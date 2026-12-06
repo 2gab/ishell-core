@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// Crate version, suffixed with the short git SHA at build time when available
+/// (e.g. from a source tarball without a `.git` directory, this is omitted).
+pub fn core_version() -> String {
+    match option_env!("ISHELL_CORE_GIT_SHA") {
+        Some(sha) => format!("{}+{sha}", env!("CARGO_PKG_VERSION")),
+        None => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_version_starts_with_cargo_pkg_version() {
+        assert!(core_version().starts_with(env!("CARGO_PKG_VERSION")));
+    }
+}
