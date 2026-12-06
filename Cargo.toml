@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[workspace]
+resolver = "2"
+members = ["core", "core-ffi", "uniffi-bindgen"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/2gab/ishell-core"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+# "z" measured smallest on arm64-v8a (the ABI that ships) — see PR body for the table.
+opt-level = "z"

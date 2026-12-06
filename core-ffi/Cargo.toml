@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "ishell-core-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ishell_core_ffi"
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+ishell-core = { path = "../core" }
+uniffi = "0.33"
