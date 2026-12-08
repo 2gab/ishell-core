@@ -1,0 +1,699 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The on-device music library index: the Android side scans files
+//! (MediaStore and SAF trees) and hands what it found to [`Library`], which
+//! indexes it into the app's single SQLite database and answers ranger-style
+//! browse queries (artists -> albums -> tracks). This module is pure Rust —
+//! no `uniffi` — so the desktop TUI can depend on it directly later; the
+//! `uniffi` wrapper lives in `core-ffi`.
+//!
+//! Identity note (see `docs/adr/0002-identity-vs-sources.md`): a
+//! [`Recording`]'s `id` is a ULID generated locally the first time this
+//! device sees it, and never leaves the device. This module does not yet
+//! implement the fingerprint/MBID resolution described in `docs/core.md`
+//! section 2 — that is a later task. The one piece of cross-source dedup it
+//! *does* do is narrower, purely local, and deliberately conservative: when
+//! [`Library::upsert_batch`] sees a brand new URI, it only even attempts to
+//! match it against an existing recording when the scanned track has a
+//! title, an album, and an artist-or-album_artist that are all present and
+//! non-empty after normalization — untagged or sparsely tagged tracks are
+//! never deduped (NULL never matches NULL) and always get their own
+//! recording. When those are present, a match additionally requires: the
+//! candidate recording has no location already in the *same* source (dedup
+//! is cross-source only); both sides have a `duration_ms` and they're within
+//! 2 seconds of each other (missing duration on either side means no
+//! dedup); and, if both sides have an MBID, it's equal (equal MBIDs confirm
+//! a match, different MBIDs veto one even if everything else lines up). When
+//! all of that holds, e.g. the same album indexed via both MediaStore and a
+//! SAF tree, the new location attaches to the existing recording instead of
+//! creating a duplicate, so it ends up as one recording with two locations.
+//! That is a convenience for this device's own index, not the portable
+//! `RecordingRef` identity resolution that scrobbles/playlists will need
+//! across devices and accounts.
+
+mod migrations;
+mod normalize;
+mod ulid;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Mutex;
+
+use rusqlite::{Connection, OptionalExtension, Row};
+
+/// Errors from any `Library` operation. Wraps `rusqlite::Error` behind this
+/// module's own type so callers (including `core-ffi`) never need to know
+/// this is backed by SQLite.
+#[derive(Debug)]
+pub enum LibraryError {
+    Database(String),
+    UnknownScan,
+}
+
+impl fmt::Display for LibraryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LibraryError::Database(message) => write!(f, "library database error: {message}"),
+            LibraryError::UnknownScan => {
+                write!(
+                    f,
+                    "scan id was not returned by begin_scan on this Library, or was already finished"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for LibraryError {}
+
+impl From<rusqlite::Error> for LibraryError {
+    fn from(error: rusqlite::Error) -> Self {
+        LibraryError::Database(error.to_string())
+    }
+}
+
+type Result<T> = std::result::Result<T, LibraryError>;
+
+/// Where a scanned file was found. Mirrors `source.kind` in the schema as
+/// text (`mediastore`/`saf_tree`/`file`) rather than a SQL `CHECK`
+/// constraint, so a future kind doesn't need a migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    MediaStore,
+    SafTree,
+    File,
+}
+
+impl SourceKind {
+    fn as_db_str(self) -> &'static str {
+        match self {
+            SourceKind::MediaStore => "mediastore",
+            SourceKind::SafTree => "saf_tree",
+            SourceKind::File => "file",
+        }
+    }
+
+    fn from_db_str(value: &str) -> Self {
+        match value {
+            "mediastore" => SourceKind::MediaStore,
+            "saf_tree" => SourceKind::SafTree,
+            _ => SourceKind::File,
+        }
+    }
+}
+
+/// Identifies a source to scan, before it necessarily exists in the
+/// database — `Library::begin_scan` finds-or-creates the matching `source`
+/// row by `(kind, root)`.
+#[derive(Debug, Clone)]
+pub struct SourceDescriptor {
+    pub kind: SourceKind,
+    pub root: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceRow {
+    pub id: String,
+    pub kind: SourceKind,
+    pub root: String,
+    pub added_at: i64,
+}
+
+/// A scan in progress against one source. Opaque to callers beyond passing
+/// it to `upsert_batch`/`finish_scan`; `source_id`/`scan_seq` are public only
+/// because `core-ffi` needs them to define its own mirrored uniffi record.
+#[derive(Debug, Clone)]
+pub struct ScanId {
+    pub source_id: String,
+    pub scan_seq: i64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ScanCounters {
+    added: u32,
+    updated: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub added: u32,
+    pub updated: u32,
+    pub removed: u32,
+}
+
+/// One file as reported by the Android-side scanner for a given source. Not
+/// yet a `Recording` — `upsert_batch` decides whether it is a new recording,
+/// an update to an existing one, or an unchanged re-scan.
+#[derive(Debug, Clone)]
+pub struct ScannedTrack {
+    pub uri: String,
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub track_no: Option<i64>,
+    pub disc_no: Option<i64>,
+    pub year: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub codec: Option<String>,
+    pub bitrate: Option<i64>,
+    pub sample_rate: Option<i64>,
+    pub size: Option<i64>,
+    pub mtime: Option<i64>,
+    pub mbid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArtistRow {
+    pub name: String,
+    pub album_count: u32,
+    pub track_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlbumRow {
+    pub title: Option<String>,
+    pub year: Option<i64>,
+    pub track_count: u32,
+    pub duration_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackRow {
+    pub id: String,
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub track_no: Option<i64>,
+    pub disc_no: Option<i64>,
+    pub year: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub codec: Option<String>,
+    pub bitrate: Option<i64>,
+    pub sample_rate: Option<i64>,
+    pub mbid: Option<String>,
+    pub added_at: i64,
+    pub updated_at: i64,
+}
+
+fn track_row_from_sql(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
+    Ok(TrackRow {
+        id: row.get("id")?,
+        title: row.get("title")?,
+        artist: row.get("artist")?,
+        album: row.get("album")?,
+        album_artist: row.get("album_artist")?,
+        track_no: row.get("track_no")?,
+        disc_no: row.get("disc_no")?,
+        year: row.get("year")?,
+        duration_ms: row.get("duration_ms")?,
+        codec: row.get("codec")?,
+        bitrate: row.get("bitrate")?,
+        sample_rate: row.get("sample_rate")?,
+        mbid: row.get("mbid")?,
+        added_at: row.get("added_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+/// "Unknown artist", the fallback used when a recording has neither
+/// `album_artist` nor `artist` tagged.
+const UNKNOWN_ARTIST: &str = "unknown artist";
+
+fn effective_artist(album_artist: &Option<String>, artist: &Option<String>) -> String {
+    album_artist
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| artist.as_deref().filter(|value| !value.trim().is_empty()))
+        .unwrap_or(UNKNOWN_ARTIST)
+        .to_string()
+}
+
+fn now_unix_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// The on-device music library: one SQLite database, one protected
+/// connection. `&self` methods lock internally, so `Library` is safe to
+/// share (e.g. as an `Arc<Library>` across uniffi's FFI boundary) and call
+/// from multiple threads concurrently; calls simply queue behind the lock
+/// rather than racing.
+pub struct Library {
+    conn: Mutex<Connection>,
+    active_scans: Mutex<HashMap<(String, i64), ScanCounters>>,
+}
+
+impl Library {
+    /// Opens (creating if needed) the library database at `db_path`,
+    /// enabling WAL journaling and foreign key enforcement, and applying any
+    /// pending schema migrations.
+    pub fn open(db_path: &str) -> Result<Self> {
+        let conn = Connection::open(db_path)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        migrations::apply(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            active_scans: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn begin_scan(&self, source: SourceDescriptor) -> Result<ScanId> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO source (id, kind, root, added_at, scan_seq)
+             VALUES (?1, ?2, ?3, ?4, 1)
+             ON CONFLICT (kind, root) DO UPDATE SET scan_seq = scan_seq + 1",
+            (ulid::new_ulid(), source.kind.as_db_str(), &source.root, now),
+        )?;
+
+        let (source_id, scan_seq) = conn.query_row(
+            "SELECT id, scan_seq FROM source WHERE kind = ?1 AND root = ?2",
+            (source.kind.as_db_str(), &source.root),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+
+        self.active_scans
+            .lock()
+            .unwrap()
+            .insert((source_id.clone(), scan_seq), ScanCounters::default());
+
+        Ok(ScanId {
+            source_id,
+            scan_seq,
+        })
+    }
+
+    pub fn upsert_batch(&self, scan: &ScanId, tracks: Vec<ScannedTrack>) -> Result<()> {
+        let mut counters = {
+            let scans = self.active_scans.lock().unwrap();
+            *scans
+                .get(&(scan.source_id.clone(), scan.scan_seq))
+                .ok_or(LibraryError::UnknownScan)?
+        };
+
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let now = now_unix_ms();
+
+        for track in tracks {
+            upsert_one(&tx, scan, &track, now, &mut counters)?;
+        }
+
+        tx.commit()?;
+        self.active_scans
+            .lock()
+            .unwrap()
+            .insert((scan.source_id.clone(), scan.scan_seq), counters);
+        Ok(())
+    }
+
+    pub fn finish_scan(&self, scan: ScanId) -> Result<ScanSummary> {
+        let counters = self
+            .active_scans
+            .lock()
+            .unwrap()
+            .remove(&(scan.source_id.clone(), scan.scan_seq))
+            .ok_or(LibraryError::UnknownScan)?;
+
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+
+        tx.execute(
+            "DELETE FROM location WHERE source_id = ?1 AND last_seen_scan != ?2",
+            (&scan.source_id, scan.scan_seq),
+        )?;
+
+        let removed = tx.execute(
+            "DELETE FROM recording
+             WHERE id NOT IN (SELECT DISTINCT recording_id FROM location)",
+            [],
+        )? as u32;
+
+        tx.commit()?;
+
+        Ok(ScanSummary {
+            added: counters.added,
+            updated: counters.updated,
+            removed,
+        })
+    }
+
+    pub fn artists(&self) -> Result<Vec<ArtistRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT MIN(effective_artist) AS name,
+                    COUNT(DISTINCT CASE WHEN album_sort IS NOT NULL THEN album_sort END) AS album_count,
+                    COUNT(*) AS track_count
+             FROM recording
+             GROUP BY effective_artist_sort
+             ORDER BY effective_artist_sort",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(ArtistRow {
+                    name: row.get("name")?,
+                    album_count: row.get("album_count")?,
+                    track_count: row.get("track_count")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn albums(&self, artist: &str) -> Result<Vec<AlbumRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT MIN(album) AS title,
+                    MAX(year) AS year,
+                    COUNT(*) AS track_count,
+                    SUM(COALESCE(duration_ms, 0)) AS duration_ms
+             FROM recording
+             WHERE effective_artist_sort = ?1
+             GROUP BY album_sort
+             ORDER BY album_sort",
+        )?;
+        let rows = statement
+            .query_map([normalize::sort_key(artist)], |row| {
+                Ok(AlbumRow {
+                    title: row.get("title")?,
+                    year: row.get("year")?,
+                    track_count: row.get("track_count")?,
+                    duration_ms: row.get("duration_ms")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn tracks(&self, artist: &str, album: Option<&str>) -> Result<Vec<TrackRow>> {
+        let conn = self.conn.lock().unwrap();
+        let artist_sort = normalize::sort_key(artist);
+        let album_sort = album.map(normalize::sort_key);
+
+        let mut statement = conn.prepare(
+            "SELECT * FROM recording
+             WHERE effective_artist_sort = ?1 AND album_sort IS ?2
+             ORDER BY disc_no, track_no, title_sort",
+        )?;
+        let rows = statement
+            .query_map((artist_sort, album_sort), track_row_from_sql)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn track(&self, id: &str) -> Result<Option<TrackRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT * FROM recording WHERE id = ?1",
+                [id],
+                track_row_from_sql,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn sources(&self) -> Result<Vec<SourceRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement =
+            conn.prepare("SELECT id, kind, root, added_at FROM source ORDER BY added_at")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(SourceRow {
+                    id: row.get(0)?,
+                    kind: SourceKind::from_db_str(&row.get::<_, String>(1)?),
+                    root: row.get(2)?,
+                    added_at: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Removes a source and every location it owns (`ON DELETE CASCADE`),
+    /// then removes any recording left with zero remaining locations.
+    pub fn remove_source(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM source WHERE id = ?1", [id])?;
+        tx.execute(
+            "DELETE FROM recording WHERE id NOT IN (SELECT DISTINCT recording_id FROM location)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// Finds an existing recording whose normalized metadata exactly matches
+/// `track` — the conservative cross-source dedup described in the module
+/// doc — so a new location in a different source can attach to it instead
+/// of creating a duplicate recording. Callers must only call this once
+/// they've verified `title_sort`/`effective_artist_sort`/`album_sort` are
+/// all non-empty and `duration_ms` is present; this function assumes that
+/// precondition and enforces the rest (different source, duration within
+/// 2s, MBID agreement).
+#[allow(clippy::too_many_arguments)]
+fn find_dedup_match(
+    tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
+    title_sort: &str,
+    effective_artist_sort: &str,
+    album_sort: &str,
+    track_no: Option<i64>,
+    disc_no: Option<i64>,
+    duration_ms: i64,
+    mbid: &Option<String>,
+) -> rusqlite::Result<Option<String>> {
+    tx.query_row(
+        "SELECT id FROM recording
+         WHERE title_sort = ?1 AND effective_artist_sort = ?2 AND album_sort = ?3
+           AND track_no IS ?4 AND disc_no IS ?5
+           AND duration_ms IS NOT NULL AND ABS(duration_ms - ?6) <= 2000
+           AND (?7 IS NULL OR mbid IS NULL OR mbid = ?7)
+           AND id NOT IN (SELECT recording_id FROM location WHERE source_id = ?8)
+         LIMIT 1",
+        (
+            title_sort,
+            effective_artist_sort,
+            album_sort,
+            track_no,
+            disc_no,
+            duration_ms,
+            mbid,
+            source_id,
+        ),
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn upsert_one(
+    tx: &rusqlite::Transaction<'_>,
+    scan: &ScanId,
+    track: &ScannedTrack,
+    now: i64,
+    counters: &mut ScanCounters,
+) -> rusqlite::Result<()> {
+    let existing_location = tx
+        .query_row(
+            "SELECT recording_id, size, mtime FROM location WHERE source_id = ?1 AND uri = ?2",
+            (&scan.source_id, &track.uri),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let title_sort = normalize::sort_key(&track.title);
+    let artist_sort = track.artist.as_deref().map(normalize::sort_key);
+    let album_sort = track.album.as_deref().map(normalize::sort_key);
+    let album_artist_sort = track.album_artist.as_deref().map(normalize::sort_key);
+    let artist = effective_artist(&track.album_artist, &track.artist);
+    let artist_key_sort = normalize::sort_key(&artist);
+
+    match existing_location {
+        Some((_, size, mtime)) if size == track.size && mtime == track.mtime => {
+            // Unchanged: just mark it as seen in this scan.
+            tx.execute(
+                "UPDATE location SET last_seen_scan = ?1 WHERE source_id = ?2 AND uri = ?3",
+                (scan.scan_seq, &scan.source_id, &track.uri),
+            )?;
+        }
+        Some((recording_id, _, _)) => {
+            update_recording_metadata(
+                tx,
+                &recording_id,
+                track,
+                &title_sort,
+                &artist_sort,
+                &album_sort,
+                &album_artist_sort,
+                &artist,
+                &artist_key_sort,
+                now,
+            )?;
+            tx.execute(
+                "UPDATE location SET size = ?1, mtime = ?2, last_seen_scan = ?3
+                 WHERE source_id = ?4 AND uri = ?5",
+                (
+                    track.size,
+                    track.mtime,
+                    scan.scan_seq,
+                    &scan.source_id,
+                    &track.uri,
+                ),
+            )?;
+            counters.updated += 1;
+        }
+        None => {
+            let album_sort_nonempty = album_sort.as_deref().filter(|value| !value.is_empty());
+            let has_artist_or_album_artist = artist_sort
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+                || album_artist_sort
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty());
+
+            let dedup_match = match (
+                !title_sort.is_empty(),
+                has_artist_or_album_artist,
+                album_sort_nonempty,
+                track.duration_ms,
+            ) {
+                (true, true, Some(album_sort_nonempty), Some(duration_ms)) => find_dedup_match(
+                    tx,
+                    &scan.source_id,
+                    &title_sort,
+                    &artist_key_sort,
+                    album_sort_nonempty,
+                    track.track_no,
+                    track.disc_no,
+                    duration_ms,
+                    &track.mbid,
+                )?,
+                _ => None,
+            };
+
+            let recording_id = if let Some(recording_id) = dedup_match {
+                // Same normalized metadata as a recording from a different
+                // source: attach this location to it rather than inserting a
+                // duplicate. Metadata is left as-is — it already matches by
+                // construction of the dedup query.
+                recording_id
+            } else {
+                let recording_id = ulid::new_ulid();
+                tx.execute(
+                    "INSERT INTO recording (
+                        id, title, title_sort, artist, artist_sort, album, album_sort,
+                        album_artist, album_artist_sort, effective_artist, effective_artist_sort,
+                        track_no, disc_no, year, duration_ms, codec, bitrate, sample_rate, mbid,
+                        added_at, updated_at
+                     ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                        ?18, ?19, ?20, ?20
+                     )",
+                    rusqlite::params![
+                        recording_id,
+                        track.title,
+                        title_sort,
+                        track.artist,
+                        artist_sort,
+                        track.album,
+                        album_sort,
+                        track.album_artist,
+                        album_artist_sort,
+                        artist,
+                        artist_key_sort,
+                        track.track_no,
+                        track.disc_no,
+                        track.year,
+                        track.duration_ms,
+                        track.codec,
+                        track.bitrate,
+                        track.sample_rate,
+                        track.mbid,
+                        now,
+                    ],
+                )?;
+                counters.added += 1;
+                recording_id
+            };
+
+            tx.execute(
+                "INSERT INTO location (recording_id, source_id, uri, size, mtime, last_seen_scan)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (
+                    recording_id,
+                    &scan.source_id,
+                    &track.uri,
+                    track.size,
+                    track.mtime,
+                    scan.scan_seq,
+                ),
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_recording_metadata(
+    tx: &rusqlite::Transaction<'_>,
+    recording_id: &str,
+    track: &ScannedTrack,
+    title_sort: &str,
+    artist_sort: &Option<String>,
+    album_sort: &Option<String>,
+    album_artist_sort: &Option<String>,
+    effective_artist: &str,
+    effective_artist_sort: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE recording SET
+            title = ?1, title_sort = ?2, artist = ?3, artist_sort = ?4, album = ?5, album_sort = ?6,
+            album_artist = ?7, album_artist_sort = ?8, effective_artist = ?9, effective_artist_sort = ?10,
+            track_no = ?11, disc_no = ?12, year = ?13, duration_ms = ?14, codec = ?15, bitrate = ?16,
+            sample_rate = ?17, updated_at = ?18
+         WHERE id = ?19",
+        rusqlite::params![
+            track.title,
+            title_sort,
+            track.artist,
+            artist_sort,
+            track.album,
+            album_sort,
+            track.album_artist,
+            album_artist_sort,
+            effective_artist,
+            effective_artist_sort,
+            track.track_no,
+            track.disc_no,
+            track.year,
+            track.duration_ms,
+            track.codec,
+            track.bitrate,
+            track.sample_rate,
+            now,
+            recording_id,
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

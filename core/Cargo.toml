@@ -9,3 +9,7 @@ repository.workspace = true
 
 [lib]
 name = "ishell_core"
+
+[dependencies]
+getrandom = "0.4.4"
+rusqlite = { version = "0.43.0", features = ["bundled"] }

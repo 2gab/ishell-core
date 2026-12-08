@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::*;
+
+fn track(uri: &str, title: &str, artist: &str, album: &str, track_no: i64) -> ScannedTrack {
+    ScannedTrack {
+        uri: uri.to_string(),
+        title: title.to_string(),
+        artist: Some(artist.to_string()),
+        album: Some(album.to_string()),
+        album_artist: None,
+        track_no: Some(track_no),
+        disc_no: Some(1),
+        year: Some(2001),
+        duration_ms: Some(200_000),
+        codec: Some("flac".to_string()),
+        bitrate: Some(900_000),
+        sample_rate: Some(44_100),
+        size: Some(10_000_000),
+        mtime: Some(1_000),
+        mbid: None,
+    }
+}
+
+fn mediastore(root: &str) -> SourceDescriptor {
+    SourceDescriptor {
+        kind: SourceKind::MediaStore,
+        root: root.to_string(),
+    }
+}
+
+#[test]
+fn initial_scan_indexes_every_track() {
+    let lib = Library::open(":memory:").unwrap();
+    let scan = lib.begin_scan(mediastore("primary")).unwrap();
+    lib.upsert_batch(
+        &scan,
+        vec![
+            track("content://1", "Track One", "Artist", "Album", 1),
+            track("content://2", "Track Two", "Artist", "Album", 2),
+        ],
+    )
+    .unwrap();
+    let summary = lib.finish_scan(scan).unwrap();
+
+    assert_eq!(
+        summary,
+        ScanSummary {
+            added: 2,
+            updated: 0,
+            removed: 0
+        }
+    );
+    let tracks = lib.tracks("Artist", Some("Album")).unwrap();
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0].title, "Track One");
+    assert_eq!(tracks[1].title, "Track Two");
+}
+
+#[test]
+fn rescan_detects_new_changed_and_removed_files() {
+    let lib = Library::open(":memory:").unwrap();
+    let source = mediastore("primary");
+
+    let scan1 = lib.begin_scan(source.clone()).unwrap();
+    lib.upsert_batch(
+        &scan1,
+        vec![
+            track("content://keep", "Keep", "Artist", "Album", 1),
+            track("content://drop", "Drop", "Artist", "Album", 2),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        lib.finish_scan(scan1).unwrap(),
+        ScanSummary {
+            added: 2,
+            updated: 0,
+            removed: 0
+        }
+    );
+
+    // Second scan: "keep" is re-seen unchanged, "drop" is gone, "add" is new,
+    // and we also feed "keep" again but with different size/mtime (changed).
+    let scan2 = lib.begin_scan(source).unwrap();
+    let mut changed = track("content://keep", "Keep (Remaster)", "Artist", "Album", 1);
+    changed.size = Some(999);
+    changed.mtime = Some(999);
+    lib.upsert_batch(
+        &scan2,
+        vec![changed, track("content://add", "Add", "Artist", "Album", 3)],
+    )
+    .unwrap();
+    let summary = lib.finish_scan(scan2).unwrap();
+
+    assert_eq!(
+        summary,
+        ScanSummary {
+            added: 1,
+            updated: 1,
+            removed: 1
+        }
+    );
+
+    let titles: Vec<String> = lib
+        .tracks("Artist", Some("Album"))
+        .unwrap()
+        .into_iter()
+        .map(|t| t.title)
+        .collect();
+    assert_eq!(titles, vec!["Keep (Remaster)", "Add"]);
+}
+
+#[test]
+fn two_sources_same_track_is_one_recording_two_locations() {
+    let lib = Library::open(":memory:").unwrap();
+
+    let scan_a = lib.begin_scan(mediastore("device-storage")).unwrap();
+    lib.upsert_batch(
+        &scan_a,
+        vec![track("content://a/1", "Shared", "Artist", "Album", 1)],
+    )
+    .unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let scan_b = lib
+        .begin_scan(SourceDescriptor {
+            kind: SourceKind::SafTree,
+            root: "tree://sd-card".to_string(),
+        })
+        .unwrap();
+    let summary_b = {
+        lib.upsert_batch(
+            &scan_b,
+            vec![track("content://b/1", "Shared", "Artist", "Album", 1)],
+        )
+        .unwrap();
+        lib.finish_scan(scan_b).unwrap()
+    };
+
+    // The second source's copy matches the first by normalized metadata, so
+    // it should NOT create a second recording.
+    assert_eq!(
+        summary_b,
+        ScanSummary {
+            added: 0,
+            updated: 0,
+            removed: 0
+        }
+    );
+
+    let tracks = lib.tracks("Artist", Some("Album")).unwrap();
+    assert_eq!(tracks.len(), 1);
+
+    let sources = lib.sources().unwrap();
+    assert_eq!(sources.len(), 2);
+}
+
+#[test]
+fn removing_a_source_drops_its_only_recordings_but_keeps_shared_ones() {
+    let lib = Library::open(":memory:").unwrap();
+
+    let scan_a = lib.begin_scan(mediastore("a")).unwrap();
+    let source_a = scan_a.source_id.clone();
+    lib.upsert_batch(
+        &scan_a,
+        vec![
+            track("content://a/shared", "Shared", "Artist", "Album", 1),
+            track("content://a/only", "OnlyA", "Artist", "Album", 2),
+        ],
+    )
+    .unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let scan_b = lib
+        .begin_scan(SourceDescriptor {
+            kind: SourceKind::SafTree,
+            root: "b".to_string(),
+        })
+        .unwrap();
+    lib.upsert_batch(
+        &scan_b,
+        vec![track("content://b/shared", "Shared", "Artist", "Album", 1)],
+    )
+    .unwrap();
+    lib.finish_scan(scan_b).unwrap();
+
+    lib.remove_source(&source_a).unwrap();
+
+    let titles: Vec<String> = lib
+        .tracks("Artist", Some("Album"))
+        .unwrap()
+        .into_iter()
+        .map(|t| t.title)
+        .collect();
+    assert_eq!(titles, vec!["Shared"]);
+}
+
+#[test]
+fn sort_ordering_ignores_case_accents_and_leading_articles() {
+    let lib = Library::open(":memory:").unwrap();
+    let scan = lib.begin_scan(mediastore("primary")).unwrap();
+    lib.upsert_batch(
+        &scan,
+        vec![
+            track("content://1", "T1", "The Zephyrs", "Album", 1),
+            track("content://2", "T2", "Água", "Album", 1),
+            track("content://3", "T3", "beatles", "Album", 1),
+        ],
+    )
+    .unwrap();
+    lib.finish_scan(scan).unwrap();
+
+    let names: Vec<String> = lib.artists().unwrap().into_iter().map(|a| a.name).collect();
+    // "The Zephyrs" sorts under "zephyrs", "Água" folds to "agua", "beatles"
+    // stays "beatles" -> expected order: agua, beatles, zephyrs.
+    assert_eq!(names, vec!["Água", "beatles", "The Zephyrs"]);
+}
+
+#[test]
+fn compilation_groups_by_album_artist_not_track_artist() {
+    let lib = Library::open(":memory:").unwrap();
+    let scan = lib.begin_scan(mediastore("primary")).unwrap();
+    let mut t1 = track("content://1", "Song A", "Artist One", "Various Hits", 1);
+    t1.album_artist = Some("Various Artists".to_string());
+    let mut t2 = track("content://2", "Song B", "Artist Two", "Various Hits", 2);
+    t2.album_artist = Some("Various Artists".to_string());
+    lib.upsert_batch(&scan, vec![t1, t2]).unwrap();
+    lib.finish_scan(scan).unwrap();
+
+    let artists = lib.artists().unwrap();
+    assert_eq!(artists.len(), 1);
+    assert_eq!(artists[0].name, "Various Artists");
+    assert_eq!(artists[0].track_count, 2);
+
+    let albums = lib.albums("Various Artists").unwrap();
+    assert_eq!(albums.len(), 1);
+    assert_eq!(albums[0].title, Some("Various Hits".to_string()));
+    assert_eq!(albums[0].track_count, 2);
+}
+
+#[test]
+fn missing_artist_falls_back_to_unknown_artist() {
+    let lib = Library::open(":memory:").unwrap();
+    let scan = lib.begin_scan(mediastore("primary")).unwrap();
+    let mut untagged = track("content://1", "Mystery Track", "", "", 1);
+    untagged.artist = None;
+    untagged.album = None;
+    untagged.album_artist = None;
+    lib.upsert_batch(&scan, vec![untagged]).unwrap();
+    lib.finish_scan(scan).unwrap();
+
+    let artists = lib.artists().unwrap();
+    assert_eq!(artists.len(), 1);
+    assert_eq!(artists[0].name, "unknown artist");
+}
+
+#[test]
+fn track_by_id_round_trips() {
+    let lib = Library::open(":memory:").unwrap();
+    let scan = lib.begin_scan(mediastore("primary")).unwrap();
+    lib.upsert_batch(
+        &scan,
+        vec![track("content://1", "Solo", "Artist", "Album", 1)],
+    )
+    .unwrap();
+    lib.finish_scan(scan).unwrap();
+
+    let found = lib.tracks("Artist", Some("Album")).unwrap();
+    let id = found[0].id.clone();
+
+    let by_id = lib.track(&id).unwrap().unwrap();
+    assert_eq!(by_id.title, "Solo");
+    assert!(lib.track("not-a-real-id").unwrap().is_none());
+}
+
+#[test]
+fn untagged_tracks_with_same_title_never_dedup() {
+    let lib = Library::open(":memory:").unwrap();
+
+    let scan_a = lib.begin_scan(mediastore("a")).unwrap();
+    let mut track_a = track("content://a/1", "Untitled", "Artist", "Album", 1);
+    track_a.artist = None;
+    track_a.album = None;
+    lib.upsert_batch(&scan_a, vec![track_a]).unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let scan_b = lib
+        .begin_scan(SourceDescriptor {
+            kind: SourceKind::SafTree,
+            root: "b".to_string(),
+        })
+        .unwrap();
+    let mut track_b = track("content://b/1", "Untitled", "Artist", "Album", 1);
+    track_b.artist = None;
+    track_b.album = None;
+    let summary_b = {
+        lib.upsert_batch(&scan_b, vec![track_b]).unwrap();
+        lib.finish_scan(scan_b).unwrap()
+    };
+
+    assert_eq!(
+        summary_b,
+        ScanSummary {
+            added: 1,
+            updated: 0,
+            removed: 0
+        }
+    );
+    assert_eq!(lib.tracks("unknown artist", None).unwrap().len(), 2);
+}
+
+#[test]
+fn same_source_never_dedups_even_with_identical_tags() {
+    let lib = Library::open(":memory:").unwrap();
+    let scan = lib.begin_scan(mediastore("primary")).unwrap();
+    lib.upsert_batch(
+        &scan,
+        vec![
+            track("content://1", "Shared", "Artist", "Album", 1),
+            track("content://2", "Shared", "Artist", "Album", 1),
+        ],
+    )
+    .unwrap();
+    let summary = lib.finish_scan(scan).unwrap();
+
+    assert_eq!(
+        summary,
+        ScanSummary {
+            added: 2,
+            updated: 0,
+            removed: 0
+        }
+    );
+    assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);
+}
+
+#[test]
+fn cross_source_dedup_tolerates_small_duration_difference() {
+    let lib = Library::open(":memory:").unwrap();
+
+    let scan_a = lib.begin_scan(mediastore("a")).unwrap();
+    let mut track_a = track("content://a/1", "Shared", "Artist", "Album", 1);
+    track_a.duration_ms = Some(180_000); // 3:00
+    lib.upsert_batch(&scan_a, vec![track_a]).unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let scan_b = lib
+        .begin_scan(SourceDescriptor {
+            kind: SourceKind::SafTree,
+            root: "b".to_string(),
+        })
+        .unwrap();
+    let mut track_b = track("content://b/1", "Shared", "Artist", "Album", 1);
+    track_b.duration_ms = Some(181_000); // 3:01
+    let summary_b = {
+        lib.upsert_batch(&scan_b, vec![track_b]).unwrap();
+        lib.finish_scan(scan_b).unwrap()
+    };
+
+    assert_eq!(
+        summary_b,
+        ScanSummary {
+            added: 0,
+            updated: 0,
+            removed: 0
+        }
+    );
+    let tracks = lib.tracks("Artist", Some("Album")).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(lib.sources().unwrap().len(), 2);
+}
+
+#[test]
+fn cross_source_dedup_rejects_large_duration_difference() {
+    let lib = Library::open(":memory:").unwrap();
+
+    let scan_a = lib.begin_scan(mediastore("a")).unwrap();
+    let mut track_a = track("content://a/1", "Shared", "Artist", "Album", 1);
+    track_a.duration_ms = Some(180_000); // 3:00
+    lib.upsert_batch(&scan_a, vec![track_a]).unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let scan_b = lib
+        .begin_scan(SourceDescriptor {
+            kind: SourceKind::SafTree,
+            root: "b".to_string(),
+        })
+        .unwrap();
+    let mut track_b = track("content://b/1", "Shared", "Artist", "Album", 1);
+    track_b.duration_ms = Some(250_000); // 4:10
+    let summary_b = {
+        lib.upsert_batch(&scan_b, vec![track_b]).unwrap();
+        lib.finish_scan(scan_b).unwrap()
+    };
+
+    assert_eq!(
+        summary_b,
+        ScanSummary {
+            added: 1,
+            updated: 0,
+            removed: 0
+        }
+    );
+    assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);
+}
+
+#[test]
+fn cross_source_dedup_rejects_mismatched_mbid() {
+    let lib = Library::open(":memory:").unwrap();
+
+    let scan_a = lib.begin_scan(mediastore("a")).unwrap();
+    let mut track_a = track("content://a/1", "Shared", "Artist", "Album", 1);
+    track_a.mbid = Some("mbid-one".to_string());
+    lib.upsert_batch(&scan_a, vec![track_a]).unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let scan_b = lib
+        .begin_scan(SourceDescriptor {
+            kind: SourceKind::SafTree,
+            root: "b".to_string(),
+        })
+        .unwrap();
+    let mut track_b = track("content://b/1", "Shared", "Artist", "Album", 1);
+    track_b.mbid = Some("mbid-two".to_string());
+    let summary_b = {
+        lib.upsert_batch(&scan_b, vec![track_b]).unwrap();
+        lib.finish_scan(scan_b).unwrap()
+    };
+
+    assert_eq!(
+        summary_b,
+        ScanSummary {
+            added: 1,
+            updated: 0,
+            removed: 0
+        }
+    );
+    assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "run with `cargo test -- --ignored --nocapture` to see timings; load test, not a correctness assertion"]
+fn load_test_10k_tracks_in_batches_of_500() {
+    use std::time::Instant;
+
+    let db_path = std::env::temp_dir().join(format!(
+        "ishell-library-load-test-{}.sqlite3",
+        ulid::new_ulid()
+    ));
+    let lib = Library::open(db_path.to_str().unwrap()).unwrap();
+
+    let scan = lib.begin_scan(mediastore("load-test")).unwrap();
+    let scan_start = Instant::now();
+    for batch in 0..20 {
+        let tracks: Vec<ScannedTrack> = (0..500)
+            .map(|i| {
+                let n = batch * 500 + i;
+                let mut t = track(
+                    &format!("content://{n}"),
+                    &format!("Track {n}"),
+                    &format!("Artist {}", n % 200),
+                    &format!("Album {}", n % 800),
+                    (n % 20) as i64,
+                );
+                t.mtime = Some(n as i64);
+                t
+            })
+            .collect();
+        lib.upsert_batch(&scan, tracks).unwrap();
+    }
+    let summary = lib.finish_scan(scan).unwrap();
+    let scan_elapsed = scan_start.elapsed();
+    assert_eq!(summary.added, 10_000);
+
+    let query_start = Instant::now();
+    let artists = lib.artists().unwrap();
+    let artists_elapsed = query_start.elapsed();
+
+    let album_start = Instant::now();
+    let _ = lib.albums(&artists[0].name).unwrap();
+    let album_elapsed = album_start.elapsed();
+
+    println!(
+        "load test: scan of 10000 tracks (20 batches of 500) took {scan_elapsed:?}; \
+         artists() over {} artists took {artists_elapsed:?}; albums() took {album_elapsed:?}",
+        artists.len()
+    );
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
+    let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+}
