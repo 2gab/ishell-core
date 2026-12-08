@@ -440,6 +440,85 @@ fn cross_source_dedup_rejects_mismatched_mbid() {
 }
 
 #[test]
+fn track_uri_matches_its_single_location() {
+    let lib = Library::open(":memory:").unwrap();
+    let scan = lib.begin_scan(mediastore("primary")).unwrap();
+    lib.upsert_batch(
+        &scan,
+        vec![track("content://1", "Solo", "Artist", "Album", 1)],
+    )
+    .unwrap();
+    lib.finish_scan(scan).unwrap();
+
+    let found = &lib.tracks("Artist", Some("Album")).unwrap()[0];
+    assert_eq!(found.uri, "content://1");
+
+    let locations = lib.locations(&found.id).unwrap();
+    assert_eq!(locations.len(), 1);
+    assert_eq!(locations[0].uri, "content://1");
+    assert_eq!(locations[0].source_kind, SourceKind::MediaStore);
+}
+
+#[test]
+fn uri_tie_breaks_by_source_kind_then_most_recent_scan_wins() {
+    let lib = Library::open(":memory:").unwrap();
+
+    // Both sources scan the same track once each: tied on last_seen_scan, so
+    // the mediastore copy should be preferred.
+    let scan_a = lib.begin_scan(mediastore("a")).unwrap();
+    lib.upsert_batch(
+        &scan_a,
+        vec![track("content://a/1", "Shared", "Artist", "Album", 1)],
+    )
+    .unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let saf = SourceDescriptor {
+        kind: SourceKind::SafTree,
+        root: "b".to_string(),
+    };
+    let scan_b = lib.begin_scan(saf.clone()).unwrap();
+    lib.upsert_batch(
+        &scan_b,
+        vec![track("content://b/1", "Shared", "Artist", "Album", 1)],
+    )
+    .unwrap();
+    lib.finish_scan(scan_b).unwrap();
+
+    let found = &lib.tracks("Artist", Some("Album")).unwrap()[0];
+    assert_eq!(found.uri, "content://a/1", "tied scans prefer mediastore");
+
+    let locations = lib.locations(&found.id).unwrap();
+    assert_eq!(locations.len(), 2);
+    assert_eq!(locations[0].uri, "content://a/1");
+    assert_eq!(locations[1].uri, "content://b/1");
+
+    // Rescan only the SAF source: its last_seen_scan is now higher than
+    // mediastore's, so recency should outrank the kind tie-break.
+    let scan_b2 = lib.begin_scan(saf).unwrap();
+    lib.upsert_batch(
+        &scan_b2,
+        vec![track("content://b/1", "Shared", "Artist", "Album", 1)],
+    )
+    .unwrap();
+    lib.finish_scan(scan_b2).unwrap();
+
+    let found = lib.track(&found.id).unwrap().unwrap();
+    assert_eq!(
+        found.uri, "content://b/1",
+        "more recently scanned location wins over the kind tie-break"
+    );
+    let locations = lib.locations(&found.id).unwrap();
+    assert_eq!(locations[0].uri, "content://b/1");
+}
+
+#[test]
+fn locations_for_unknown_recording_is_empty() {
+    let lib = Library::open(":memory:").unwrap();
+    assert!(lib.locations("not-a-real-id").unwrap().is_empty());
+}
+
+#[test]
 #[ignore = "run with `cargo test -- --ignored --nocapture` to see timings; load test, not a correctness assertion"]
 fn load_test_10k_tracks_in_batches_of_500() {
     use std::time::Instant;
