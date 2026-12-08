@@ -4,6 +4,15 @@
 //! uniffi `Record`/`Enum`/`Object`/`Error`, converting at the boundary, so
 //! `ishell-core` itself stays free of a `uniffi` dependency (see the module
 //! doc on `ishell_core::library` and `docs/core.md` section 0).
+//!
+//! The exported object is named [`LibraryIndex`], not `Library`: uniffi's
+//! Kotlin/JNA backend generates its own internal scaffolding against
+//! `com.sun.jna.Library`, and a uniffi object literally named `Library`
+//! shadows that import in the same generated file (same-file declarations
+//! win over a wildcard import in Kotlin), which fails to compile on the
+//! Android side. Caught building this crate's Kotlin bindings for the first
+//! time in `ishell-android`'s `:core-ffi` module — `cargo test`/`clippy` here
+//! never exercise the generated Kotlin, so it slipped through earlier.
 
 use std::sync::Arc;
 
@@ -11,14 +20,18 @@ use ishell_core::library::{self, Library as CoreLibrary};
 
 #[derive(uniffi::Error, Debug, PartialEq, Eq)]
 pub enum LibraryError {
-    Database { message: String },
+    // Not `message`: that field name collides the same way (Kotlin's
+    // `Throwable.message` is already a property), producing an
+    // unresolvable duplicate on the generated exception class — see the
+    // module doc above.
+    Database { detail: String },
     UnknownScan,
 }
 
 impl std::fmt::Display for LibraryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LibraryError::Database { message } => write!(f, "library database error: {message}"),
+            LibraryError::Database { detail } => write!(f, "library database error: {detail}"),
             LibraryError::UnknownScan => write!(f, "unknown or already-finished scan id"),
         }
     }
@@ -27,7 +40,7 @@ impl std::fmt::Display for LibraryError {
 impl From<library::LibraryError> for LibraryError {
     fn from(error: library::LibraryError) -> Self {
         match error {
-            library::LibraryError::Database(message) => LibraryError::Database { message },
+            library::LibraryError::Database(detail) => LibraryError::Database { detail },
             library::LibraryError::UnknownScan => LibraryError::UnknownScan,
         }
     }
@@ -243,19 +256,19 @@ impl From<library::SourceRow> for SourceRow {
 
 /// Opens (or creates) the library database at `db_path`.
 #[uniffi::export]
-pub fn open_library(db_path: String) -> Result<Arc<Library>> {
-    Ok(Arc::new(Library {
+pub fn open_library(db_path: String) -> Result<Arc<LibraryIndex>> {
+    Ok(Arc::new(LibraryIndex {
         inner: CoreLibrary::open(&db_path)?,
     }))
 }
 
 #[derive(uniffi::Object)]
-pub struct Library {
+pub struct LibraryIndex {
     inner: CoreLibrary,
 }
 
 #[uniffi::export]
-impl Library {
+impl LibraryIndex {
     pub fn begin_scan(&self, source: SourceDescriptor) -> Result<ScanId> {
         let scan = self.inner.begin_scan(library::SourceDescriptor {
             kind: source.kind.into(),
