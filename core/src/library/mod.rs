@@ -12,15 +12,24 @@
 //! device sees it, and never leaves the device. This module does not yet
 //! implement the fingerprint/MBID resolution described in `docs/core.md`
 //! section 2 — that is a later task. The one piece of cross-source dedup it
-//! *does* do is narrower and purely local: when [`Library::upsert_batch`]
-//! sees a brand new URI whose normalized metadata (title/artist/album/
-//! track/disc) exactly matches an existing recording from a *different*
-//! source, it attaches a new location to that recording instead of creating
-//! a duplicate, so e.g. the same album indexed via both MediaStore and a SAF
-//! tree ends up as one recording with two locations. That is a convenience
-//! for this device's own index, not the portable `RecordingRef` identity
-//! resolution that scrobbles/playlists will need across devices and
-//! accounts.
+//! *does* do is narrower, purely local, and deliberately conservative: when
+//! [`Library::upsert_batch`] sees a brand new URI, it only even attempts to
+//! match it against an existing recording when the scanned track has a
+//! title, an album, and an artist-or-album_artist that are all present and
+//! non-empty after normalization — untagged or sparsely tagged tracks are
+//! never deduped (NULL never matches NULL) and always get their own
+//! recording. When those are present, a match additionally requires: the
+//! candidate recording has no location already in the *same* source (dedup
+//! is cross-source only); both sides have a `duration_ms` and they're within
+//! 2 seconds of each other (missing duration on either side means no
+//! dedup); and, if both sides have an MBID, it's equal (equal MBIDs confirm
+//! a match, different MBIDs veto one even if everything else lines up). When
+//! all of that holds, e.g. the same album indexed via both MediaStore and a
+//! SAF tree, the new location attaches to the existing recording instead of
+//! creating a duplicate, so it ends up as one recording with two locations.
+//! That is a convenience for this device's own index, not the portable
+//! `RecordingRef` identity resolution that scrobbles/playlists will need
+//! across devices and accounts.
 
 mod migrations;
 mod normalize;
@@ -151,6 +160,7 @@ pub struct ScannedTrack {
     pub sample_rate: Option<i64>,
     pub size: Option<i64>,
     pub mtime: Option<i64>,
+    pub mbid: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -444,23 +454,43 @@ impl Library {
 }
 
 /// Finds an existing recording whose normalized metadata exactly matches
-/// `track` — the local-only dedup described in the module doc — so a new
-/// location in a different source can attach to it instead of creating a
-/// duplicate recording.
+/// `track` — the conservative cross-source dedup described in the module
+/// doc — so a new location in a different source can attach to it instead
+/// of creating a duplicate recording. Callers must only call this once
+/// they've verified `title_sort`/`effective_artist_sort`/`album_sort` are
+/// all non-empty and `duration_ms` is present; this function assumes that
+/// precondition and enforces the rest (different source, duration within
+/// 2s, MBID agreement).
+#[allow(clippy::too_many_arguments)]
 fn find_dedup_match(
     tx: &rusqlite::Transaction<'_>,
+    source_id: &str,
     title_sort: &str,
-    artist_sort: &Option<String>,
-    album_sort: &Option<String>,
+    effective_artist_sort: &str,
+    album_sort: &str,
     track_no: Option<i64>,
     disc_no: Option<i64>,
+    duration_ms: i64,
+    mbid: &Option<String>,
 ) -> rusqlite::Result<Option<String>> {
     tx.query_row(
         "SELECT id FROM recording
-         WHERE title_sort = ?1 AND artist_sort IS ?2 AND album_sort IS ?3
+         WHERE title_sort = ?1 AND effective_artist_sort = ?2 AND album_sort = ?3
            AND track_no IS ?4 AND disc_no IS ?5
+           AND duration_ms IS NOT NULL AND ABS(duration_ms - ?6) <= 2000
+           AND (?7 IS NULL OR mbid IS NULL OR mbid = ?7)
+           AND id NOT IN (SELECT recording_id FROM location WHERE source_id = ?8)
          LIMIT 1",
-        (title_sort, artist_sort, album_sort, track_no, disc_no),
+        (
+            title_sort,
+            effective_artist_sort,
+            album_sort,
+            track_no,
+            disc_no,
+            duration_ms,
+            mbid,
+            source_id,
+        ),
         |row| row.get(0),
     )
     .optional()
@@ -529,14 +559,33 @@ fn upsert_one(
             counters.updated += 1;
         }
         None => {
-            let dedup_match = find_dedup_match(
-                tx,
-                &title_sort,
-                &artist_sort,
-                &album_sort,
-                track.track_no,
-                track.disc_no,
-            )?;
+            let album_sort_nonempty = album_sort.as_deref().filter(|value| !value.is_empty());
+            let has_artist_or_album_artist = artist_sort
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+                || album_artist_sort
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty());
+
+            let dedup_match = match (
+                !title_sort.is_empty(),
+                has_artist_or_album_artist,
+                album_sort_nonempty,
+                track.duration_ms,
+            ) {
+                (true, true, Some(album_sort_nonempty), Some(duration_ms)) => find_dedup_match(
+                    tx,
+                    &scan.source_id,
+                    &title_sort,
+                    &artist_key_sort,
+                    album_sort_nonempty,
+                    track.track_no,
+                    track.disc_no,
+                    duration_ms,
+                    &track.mbid,
+                )?,
+                _ => None,
+            };
 
             let recording_id = if let Some(recording_id) = dedup_match {
                 // Same normalized metadata as a recording from a different
@@ -554,7 +603,7 @@ fn upsert_one(
                         added_at, updated_at
                      ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                        ?18, NULL, ?19, ?19
+                        ?18, ?19, ?20, ?20
                      )",
                     rusqlite::params![
                         recording_id,
@@ -575,6 +624,7 @@ fn upsert_one(
                         track.codec,
                         track.bitrate,
                         track.sample_rate,
+                        track.mbid,
                         now,
                     ],
                 )?;

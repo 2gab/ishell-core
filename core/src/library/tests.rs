@@ -18,6 +18,7 @@ fn track(uri: &str, title: &str, artist: &str, album: &str, track_no: i64) -> Sc
         sample_rate: Some(44_100),
         size: Some(10_000_000),
         mtime: Some(1_000),
+        mbid: None,
     }
 }
 
@@ -271,6 +272,171 @@ fn track_by_id_round_trips() {
     let by_id = lib.track(&id).unwrap().unwrap();
     assert_eq!(by_id.title, "Solo");
     assert!(lib.track("not-a-real-id").unwrap().is_none());
+}
+
+#[test]
+fn untagged_tracks_with_same_title_never_dedup() {
+    let lib = Library::open(":memory:").unwrap();
+
+    let scan_a = lib.begin_scan(mediastore("a")).unwrap();
+    let mut track_a = track("content://a/1", "Untitled", "Artist", "Album", 1);
+    track_a.artist = None;
+    track_a.album = None;
+    lib.upsert_batch(&scan_a, vec![track_a]).unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let scan_b = lib
+        .begin_scan(SourceDescriptor {
+            kind: SourceKind::SafTree,
+            root: "b".to_string(),
+        })
+        .unwrap();
+    let mut track_b = track("content://b/1", "Untitled", "Artist", "Album", 1);
+    track_b.artist = None;
+    track_b.album = None;
+    let summary_b = {
+        lib.upsert_batch(&scan_b, vec![track_b]).unwrap();
+        lib.finish_scan(scan_b).unwrap()
+    };
+
+    assert_eq!(
+        summary_b,
+        ScanSummary {
+            added: 1,
+            updated: 0,
+            removed: 0
+        }
+    );
+    assert_eq!(lib.tracks("unknown artist", None).unwrap().len(), 2);
+}
+
+#[test]
+fn same_source_never_dedups_even_with_identical_tags() {
+    let lib = Library::open(":memory:").unwrap();
+    let scan = lib.begin_scan(mediastore("primary")).unwrap();
+    lib.upsert_batch(
+        &scan,
+        vec![
+            track("content://1", "Shared", "Artist", "Album", 1),
+            track("content://2", "Shared", "Artist", "Album", 1),
+        ],
+    )
+    .unwrap();
+    let summary = lib.finish_scan(scan).unwrap();
+
+    assert_eq!(
+        summary,
+        ScanSummary {
+            added: 2,
+            updated: 0,
+            removed: 0
+        }
+    );
+    assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);
+}
+
+#[test]
+fn cross_source_dedup_tolerates_small_duration_difference() {
+    let lib = Library::open(":memory:").unwrap();
+
+    let scan_a = lib.begin_scan(mediastore("a")).unwrap();
+    let mut track_a = track("content://a/1", "Shared", "Artist", "Album", 1);
+    track_a.duration_ms = Some(180_000); // 3:00
+    lib.upsert_batch(&scan_a, vec![track_a]).unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let scan_b = lib
+        .begin_scan(SourceDescriptor {
+            kind: SourceKind::SafTree,
+            root: "b".to_string(),
+        })
+        .unwrap();
+    let mut track_b = track("content://b/1", "Shared", "Artist", "Album", 1);
+    track_b.duration_ms = Some(181_000); // 3:01
+    let summary_b = {
+        lib.upsert_batch(&scan_b, vec![track_b]).unwrap();
+        lib.finish_scan(scan_b).unwrap()
+    };
+
+    assert_eq!(
+        summary_b,
+        ScanSummary {
+            added: 0,
+            updated: 0,
+            removed: 0
+        }
+    );
+    let tracks = lib.tracks("Artist", Some("Album")).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(lib.sources().unwrap().len(), 2);
+}
+
+#[test]
+fn cross_source_dedup_rejects_large_duration_difference() {
+    let lib = Library::open(":memory:").unwrap();
+
+    let scan_a = lib.begin_scan(mediastore("a")).unwrap();
+    let mut track_a = track("content://a/1", "Shared", "Artist", "Album", 1);
+    track_a.duration_ms = Some(180_000); // 3:00
+    lib.upsert_batch(&scan_a, vec![track_a]).unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let scan_b = lib
+        .begin_scan(SourceDescriptor {
+            kind: SourceKind::SafTree,
+            root: "b".to_string(),
+        })
+        .unwrap();
+    let mut track_b = track("content://b/1", "Shared", "Artist", "Album", 1);
+    track_b.duration_ms = Some(250_000); // 4:10
+    let summary_b = {
+        lib.upsert_batch(&scan_b, vec![track_b]).unwrap();
+        lib.finish_scan(scan_b).unwrap()
+    };
+
+    assert_eq!(
+        summary_b,
+        ScanSummary {
+            added: 1,
+            updated: 0,
+            removed: 0
+        }
+    );
+    assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);
+}
+
+#[test]
+fn cross_source_dedup_rejects_mismatched_mbid() {
+    let lib = Library::open(":memory:").unwrap();
+
+    let scan_a = lib.begin_scan(mediastore("a")).unwrap();
+    let mut track_a = track("content://a/1", "Shared", "Artist", "Album", 1);
+    track_a.mbid = Some("mbid-one".to_string());
+    lib.upsert_batch(&scan_a, vec![track_a]).unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let scan_b = lib
+        .begin_scan(SourceDescriptor {
+            kind: SourceKind::SafTree,
+            root: "b".to_string(),
+        })
+        .unwrap();
+    let mut track_b = track("content://b/1", "Shared", "Artist", "Album", 1);
+    track_b.mbid = Some("mbid-two".to_string());
+    let summary_b = {
+        lib.upsert_batch(&scan_b, vec![track_b]).unwrap();
+        lib.finish_scan(scan_b).unwrap()
+    };
+
+    assert_eq!(
+        summary_b,
+        ScanSummary {
+            added: 1,
+            updated: 0,
+            removed: 0
+        }
+    );
+    assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);
 }
 
 #[test]

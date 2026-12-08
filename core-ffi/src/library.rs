@@ -105,6 +105,7 @@ pub struct ScannedTrack {
     pub sample_rate: Option<i64>,
     pub size: Option<i64>,
     pub mtime: Option<i64>,
+    pub mbid: Option<String>,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -158,6 +159,7 @@ impl From<ScannedTrack> for library::ScannedTrack {
             sample_rate: track.sample_rate,
             size: track.size,
             mtime: track.mtime,
+            mbid: track.mbid,
         }
     }
 }

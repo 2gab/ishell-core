@@ -68,8 +68,13 @@ CREATE INDEX idx_recording_browse
     ON recording (effective_artist_sort, album_sort, disc_no, track_no, title_sort);
 
 -- The dedup match used by upsert_batch() when a URI is new within its source
--- (see mod.rs): same normalized metadata on a different source's copy of the
--- same recording reuses the existing recording instead of creating a
--- duplicate.
+-- (see mod.rs find_dedup_match): only consulted when the scanned track has a
+-- non-empty title, album, and artist-or-album_artist, and a duration_ms (an
+-- untagged or sparsely tagged track always gets its own recording, never
+-- matched by NULL = NULL). Among candidates with the same title_sort/
+-- effective_artist_sort/album_sort/track_no/disc_no, a match additionally
+-- requires: no location already in the *same* source (dedup is cross-source
+-- only), both durations within 2 seconds of each other, and, if both sides
+-- have an MBID, that they're equal (a differing MBID vetoes the match).
 CREATE INDEX idx_recording_dedup
-    ON recording (title_sort, artist_sort, album_sort, track_no, disc_no);
+    ON recording (title_sort, effective_artist_sort, album_sort, track_no, disc_no);
