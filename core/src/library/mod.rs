@@ -195,7 +195,35 @@ pub struct TrackRow {
     pub mbid: Option<String>,
     pub added_at: i64,
     pub updated_at: i64,
+    /// The preferred location's URI — see [`PREFERRED_LOCATION_ORDER_BY`] for
+    /// which one that is when a recording has more than one. A recording
+    /// always has at least one location (rows with zero are deleted by
+    /// `finish_scan`/`remove_source`), so this is never absent.
+    pub uri: String,
 }
+
+/// One place a recording's file was found (one source contributes at most
+/// one location per recording, but a recording can have several across
+/// sources — see the `location` table doc in `migrations/0001_init.sql`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocationRow {
+    pub source_id: String,
+    pub source_kind: SourceKind,
+    pub uri: String,
+    pub size: Option<i64>,
+    pub mtime: Option<i64>,
+}
+
+/// Picks, among a recording's locations, the one the UI should play/read
+/// from: the one seen in the most recent scan (highest `last_seen_scan` —
+/// each source bumps its own counter on every `begin_scan`, so this is a
+/// per-source "most recently confirmed present" signal); ties (e.g. two
+/// sources each freshly scanned once) break by source kind, preferring
+/// `mediastore` over `saf_tree` over `file`, since MediaStore is the default
+/// source (ADR 0006 level 1). Used both by `locations()` (first row) and by
+/// the `uri` column of `tracks()`/`track()`.
+const PREFERRED_LOCATION_ORDER_BY: &str = "ORDER BY l.last_seen_scan DESC, \
+     CASE s.kind WHEN 'mediastore' THEN 0 WHEN 'saf_tree' THEN 1 ELSE 2 END";
 
 fn track_row_from_sql(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
     Ok(TrackRow {
@@ -214,6 +242,7 @@ fn track_row_from_sql(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
         mbid: row.get("mbid")?,
         added_at: row.get("added_at")?,
         updated_at: row.get("updated_at")?,
+        uri: row.get("uri")?,
     })
 }
 
@@ -398,11 +427,13 @@ impl Library {
         let artist_sort = normalize::sort_key(artist);
         let album_sort = album.map(normalize::sort_key);
 
-        let mut statement = conn.prepare(
-            "SELECT * FROM recording
-             WHERE effective_artist_sort = ?1 AND album_sort IS ?2
-             ORDER BY disc_no, track_no, title_sort",
-        )?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT r.*, (SELECT l.uri FROM location l JOIN source s ON s.id = l.source_id
+                          WHERE l.recording_id = r.id {PREFERRED_LOCATION_ORDER_BY} LIMIT 1) AS uri
+             FROM recording r
+             WHERE r.effective_artist_sort = ?1 AND r.album_sort IS ?2
+             ORDER BY r.disc_no, r.track_no, r.title_sort"
+        ))?;
         let rows = statement
             .query_map((artist_sort, album_sort), track_row_from_sql)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -413,12 +444,42 @@ impl Library {
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
-                "SELECT * FROM recording WHERE id = ?1",
+                &format!(
+                    "SELECT r.*, (SELECT l.uri FROM location l JOIN source s ON s.id = l.source_id
+                                  WHERE l.recording_id = r.id {PREFERRED_LOCATION_ORDER_BY} LIMIT 1) AS uri
+                     FROM recording r WHERE r.id = ?1"
+                ),
                 [id],
                 track_row_from_sql,
             )
             .optional()?;
         Ok(row)
+    }
+
+    /// All of a recording's locations, preferred one first (see
+    /// [`PREFERRED_LOCATION_ORDER_BY`]) — the same ordering `tracks()`/
+    /// `track()` use to pick their single `uri` column, exposed in full so
+    /// callers can show every source a recording was found in.
+    pub fn locations(&self, recording_id: &str) -> Result<Vec<LocationRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(&format!(
+            "SELECT l.source_id, s.kind, l.uri, l.size, l.mtime
+             FROM location l JOIN source s ON s.id = l.source_id
+             WHERE l.recording_id = ?1
+             {PREFERRED_LOCATION_ORDER_BY}"
+        ))?;
+        let rows = statement
+            .query_map([recording_id], |row| {
+                Ok(LocationRow {
+                    source_id: row.get(0)?,
+                    source_kind: SourceKind::from_db_str(&row.get::<_, String>(1)?),
+                    uri: row.get(2)?,
+                    size: row.get(3)?,
+                    mtime: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn sources(&self) -> Result<Vec<SourceRow>> {

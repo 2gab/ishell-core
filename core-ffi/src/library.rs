@@ -140,6 +140,16 @@ pub struct TrackRow {
     pub mbid: Option<String>,
     pub added_at: i64,
     pub updated_at: i64,
+    pub uri: String,
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct LocationRow {
+    pub source_id: String,
+    pub source_kind: SourceKind,
+    pub uri: String,
+    pub size: Option<i64>,
+    pub mtime: Option<i64>,
 }
 
 impl From<ScannedTrack> for library::ScannedTrack {
@@ -182,6 +192,19 @@ impl From<library::TrackRow> for TrackRow {
             mbid: row.mbid,
             added_at: row.added_at,
             updated_at: row.updated_at,
+            uri: row.uri,
+        }
+    }
+}
+
+impl From<library::LocationRow> for LocationRow {
+    fn from(row: library::LocationRow) -> Self {
+        LocationRow {
+            source_id: row.source_id,
+            source_kind: row.source_kind.into(),
+            uri: row.uri,
+            size: row.size,
+            mtime: row.mtime,
         }
     }
 }
@@ -291,6 +314,15 @@ impl Library {
 
     pub fn track(&self, id: String) -> Result<Option<TrackRow>> {
         Ok(self.inner.track(&id)?.map(Into::into))
+    }
+
+    pub fn locations(&self, recording_id: String) -> Result<Vec<LocationRow>> {
+        Ok(self
+            .inner
+            .locations(&recording_id)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub fn sources(&self) -> Result<Vec<SourceRow>> {
