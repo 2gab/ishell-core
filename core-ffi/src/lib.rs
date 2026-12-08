@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod library;
+
 uniffi::setup_scaffolding!();
 
 #[uniffi::export]
