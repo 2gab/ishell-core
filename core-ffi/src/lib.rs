@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod library;
+pub mod playlist;
 
 uniffi::setup_scaffolding!();
 

@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Thin uniffi wrapper over `ishell_core::playlist`: mirrors its types as
+//! uniffi `Record`/`Enum`/`Object`/`Error`, converting at the boundary --
+//! same pattern as `core-ffi::library` (see that module's doc).
+//!
+//! Exposed as its own uniffi object, [`PlaylistStoreHandle`], rather than as
+//! more methods on [`crate::library::LibraryIndex`]: the whole point of
+//! `ishell_core::playlist::PlaylistStore` being a trait is that Android
+//! code programs against a playlist-shaped handle, independent of
+//! `LibraryIndex`, so that swapping `SqlitePlaylistStore` for a CRDT-backed
+//! implementation in 1.5 doesn't touch this FFI surface either -- bolting
+//! playlist methods onto `LibraryIndex` would blur that boundary for no
+//! benefit, since the two are already backed by the same shared connection
+//! (see [`open_playlist_store`]) rather than needing to be the same object.
+//! The handle wraps a concrete `SqlitePlaylistStore` (not `Arc<dyn
+//! PlaylistStore>`): uniffi objects need a concrete type, and a second
+//! implementation arriving in 1.5 gets its own `open_*` constructor rather
+//! than dynamic dispatch here.
+
+use std::sync::Arc;
+
+use ishell_core::playlist::{self, PlaylistStore as _, SqlitePlaylistStore};
+
+use crate::library::LibraryIndex;
+
+#[derive(uniffi::Error, Debug, PartialEq, Eq)]
+pub enum PlaylistError {
+    Database { detail: String },
+    DirtyWorktree,
+    NoChanges,
+    UnknownItem,
+    UnknownPlaylist,
+    UnknownCommit,
+    UnknownRecording,
+    DuplicateName,
+}
+
+impl std::fmt::Display for PlaylistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlaylistError::Database { detail } => write!(f, "playlist database error: {detail}"),
+            PlaylistError::DirtyWorktree => write!(f, "worktree has uncommitted changes"),
+            PlaylistError::NoChanges => write!(f, "nothing to commit"),
+            PlaylistError::UnknownItem => write!(f, "unknown item"),
+            PlaylistError::UnknownPlaylist => write!(f, "unknown playlist"),
+            PlaylistError::UnknownCommit => write!(f, "unknown commit"),
+            PlaylistError::UnknownRecording => write!(f, "unknown recording"),
+            PlaylistError::DuplicateName => write!(f, "a playlist with that name already exists"),
+        }
+    }
+}
+
+impl From<playlist::PlaylistError> for PlaylistError {
+    fn from(error: playlist::PlaylistError) -> Self {
+        match error {
+            playlist::PlaylistError::Database(detail) => PlaylistError::Database { detail },
+            playlist::PlaylistError::DirtyWorktree => PlaylistError::DirtyWorktree,
+            playlist::PlaylistError::NoChanges => PlaylistError::NoChanges,
+            playlist::PlaylistError::UnknownItem => PlaylistError::UnknownItem,
+            playlist::PlaylistError::UnknownPlaylist => PlaylistError::UnknownPlaylist,
+            playlist::PlaylistError::UnknownCommit => PlaylistError::UnknownCommit,
+            playlist::PlaylistError::UnknownRecording => PlaylistError::UnknownRecording,
+            playlist::PlaylistError::DuplicateName => PlaylistError::DuplicateName,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, PlaylistError>;
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct PlaylistRow {
+    pub id: String,
+    pub name: String,
+    pub track_count: u32,
+    pub head_short: String,
+    pub updated_at: i64,
+}
+
+impl From<playlist::PlaylistRow> for PlaylistRow {
+    fn from(row: playlist::PlaylistRow) -> Self {
+        PlaylistRow {
+            id: row.id,
+            name: row.name,
+            track_count: row.track_count,
+            head_short: row.head_short,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct CommitRow {
+    pub id: String,
+    pub short: String,
+    pub message: String,
+    pub created_at: i64,
+    pub added: u32,
+    pub removed: u32,
+}
+
+impl From<playlist::CommitRow> for CommitRow {
+    fn from(row: playlist::CommitRow) -> Self {
+        CommitRow {
+            id: row.id,
+            short: row.short,
+            message: row.message,
+            created_at: row.created_at,
+            added: row.added,
+            removed: row.removed,
+        }
+    }
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct ItemRow {
+    pub item_id: String,
+    pub recording_id: Option<String>,
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub available: bool,
+}
+
+impl From<playlist::ItemRow> for ItemRow {
+    fn from(row: playlist::ItemRow) -> Self {
+        ItemRow {
+            item_id: row.item_id,
+            recording_id: row.recording_id,
+            title: row.title,
+            artist: row.artist,
+            album: row.album,
+            duration_ms: row.duration_ms,
+            available: row.available,
+        }
+    }
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Worktree {
+    pub checked_out: Option<PlaylistRow>,
+    pub items: Vec<ItemRow>,
+    pub dirty: bool,
+}
+
+impl From<playlist::Worktree> for Worktree {
+    fn from(worktree: playlist::Worktree) -> Self {
+        Worktree {
+            checked_out: worktree.checked_out.map(Into::into),
+            items: worktree.items.into_iter().map(Into::into).collect(),
+            dirty: worktree.dirty,
+        }
+    }
+}
+
+#[derive(uniffi::Enum, Debug, Clone, PartialEq)]
+pub enum PlaylistSource {
+    Worktree,
+    Commit { id: String },
+}
+
+impl From<PlaylistSource> for playlist::PlaylistSource {
+    fn from(source: PlaylistSource) -> Self {
+        match source {
+            PlaylistSource::Worktree => playlist::PlaylistSource::Worktree,
+            PlaylistSource::Commit { id } => playlist::PlaylistSource::Commit(id),
+        }
+    }
+}
+
+#[derive(uniffi::Enum, Debug, Clone, PartialEq)]
+pub enum PlaylistRef {
+    Worktree,
+    Head { playlist_id: String },
+    Commit { id: String },
+}
+
+impl From<PlaylistRef> for playlist::PlaylistRef {
+    fn from(reference: PlaylistRef) -> Self {
+        match reference {
+            PlaylistRef::Worktree => playlist::PlaylistRef::Worktree,
+            PlaylistRef::Head { playlist_id } => playlist::PlaylistRef::Head(playlist_id),
+            PlaylistRef::Commit { id } => playlist::PlaylistRef::Commit(id),
+        }
+    }
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLineKind {
+    Added,
+    Removed,
+    Moved,
+}
+
+impl From<playlist::DiffLineKind> for DiffLineKind {
+    fn from(kind: playlist::DiffLineKind) -> Self {
+        match kind {
+            playlist::DiffLineKind::Added => DiffLineKind::Added,
+            playlist::DiffLineKind::Removed => DiffLineKind::Removed,
+            playlist::DiffLineKind::Moved => DiffLineKind::Moved,
+        }
+    }
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    pub item: ItemRow,
+}
+
+impl From<playlist::DiffLine> for DiffLine {
+    fn from(line: playlist::DiffLine) -> Self {
+        DiffLine {
+            kind: line.kind.into(),
+            item: line.item.into(),
+        }
+    }
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Diff {
+    pub lines: Vec<DiffLine>,
+    pub unchanged: u32,
+}
+
+impl From<playlist::Diff> for Diff {
+    fn from(diff: playlist::Diff) -> Self {
+        Diff {
+            lines: diff.lines.into_iter().map(Into::into).collect(),
+            unchanged: diff.unchanged,
+        }
+    }
+}
+
+/// Opens a playlist store sharing `library`'s connection -- see the module
+/// doc for why this is a separate object/constructor rather than a method
+/// on `LibraryIndex`.
+#[uniffi::export]
+pub fn open_playlist_store(library: Arc<LibraryIndex>) -> Arc<PlaylistStoreHandle> {
+    Arc::new(PlaylistStoreHandle {
+        inner: SqlitePlaylistStore::new(library.shared_connection()),
+    })
+}
+
+#[derive(uniffi::Object)]
+pub struct PlaylistStoreHandle {
+    inner: SqlitePlaylistStore,
+}
+
+#[uniffi::export]
+impl PlaylistStoreHandle {
+    pub fn worktree(&self) -> Result<Worktree> {
+        Ok(self.inner.worktree()?.into())
+    }
+
+    pub fn worktree_replace(&self, recording_ids: Vec<String>) -> Result<()> {
+        self.inner.worktree_replace(recording_ids)?;
+        Ok(())
+    }
+
+    pub fn worktree_insert(
+        &self,
+        after_item_id: Option<String>,
+        recording_ids: Vec<String>,
+    ) -> Result<()> {
+        self.inner.worktree_insert(after_item_id, recording_ids)?;
+        Ok(())
+    }
+
+    pub fn worktree_remove(&self, item_id: String) -> Result<()> {
+        self.inner.worktree_remove(&item_id)?;
+        Ok(())
+    }
+
+    pub fn worktree_move(&self, item_id: String, after_item_id: Option<String>) -> Result<()> {
+        self.inner.worktree_move(&item_id, after_item_id)?;
+        Ok(())
+    }
+
+    pub fn commit(&self, message: String) -> Result<CommitRow> {
+        Ok(self.inner.commit(&message)?.into())
+    }
+
+    pub fn playlists(&self) -> Result<Vec<PlaylistRow>> {
+        Ok(self
+            .inner
+            .playlists()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn create_playlist(&self, name: String, from: PlaylistSource) -> Result<PlaylistRow> {
+        Ok(self.inner.create_playlist(&name, from.into())?.into())
+    }
+
+    pub fn rename_playlist(&self, id: String, name: String) -> Result<()> {
+        self.inner.rename_playlist(&id, &name)?;
+        Ok(())
+    }
+
+    pub fn delete_playlist(&self, id: String) -> Result<()> {
+        self.inner.delete_playlist(&id)?;
+        Ok(())
+    }
+
+    pub fn checkout(&self, playlist_id: String, force: bool) -> Result<()> {
+        self.inner.checkout(&playlist_id, force)?;
+        Ok(())
+    }
+
+    pub fn checkout_commit(&self, commit_id: String) -> Result<()> {
+        self.inner.checkout_commit(&commit_id)?;
+        Ok(())
+    }
+
+    pub fn log(&self, playlist_id: String) -> Result<Vec<CommitRow>> {
+        Ok(self
+            .inner
+            .log(&playlist_id)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn diff(&self, a: PlaylistRef, b: PlaylistRef) -> Result<Diff> {
+        Ok(self.inner.diff(a.into(), b.into())?.into())
+    }
+}

@@ -20,6 +20,12 @@ LICENSE).
 - Todo arquivo novo (`.rs`, `.toml`, `.sh`, `.yml`, etc.) leva
   `SPDX-License-Identifier: GPL-3.0-or-later` nas primeiras linhas (comentário `//` em
   Rust, `#` em TOML/YAML/shell).
+- **Migrações já mergeadas na `main` são imutáveis.** Nunca editar um arquivo
+  `NNNN_*.sql` já mergeado (ex. `0001_init.sql`) — qualquer mudança de schema,
+  mesmo numa tabela criada por uma migração antiga, é sempre uma migração NOVA
+  (`NNNN+1_*.sql`), nunca uma edição retroativa. Bancos existentes já rodaram a
+  migração antiga; editá-la não os alcança e só diverge do que `PRAGMA
+  user_version` já marcou como aplicado.
 
 ## Instalação de ferramentas
 

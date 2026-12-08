@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 pub mod library;
+pub(crate) mod normalize;
+pub mod playlist;
+pub(crate) mod ulid;
+
+pub(crate) fn now_unix_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// Crate version, suffixed with the short git SHA at build time when available
 /// (e.g. from a source tarball without a `.git` directory, this is omitted).
