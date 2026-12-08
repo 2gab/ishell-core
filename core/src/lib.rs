@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pub mod library;
+
 /// Crate version, suffixed with the short git SHA at build time when available
 /// (e.g. from a source tarball without a `.git` directory, this is omitted).
 pub fn core_version() -> String {
