@@ -86,12 +86,9 @@ fn full_flow_worktree_to_commit_to_log_to_diff() {
     assert!(wt.dirty);
     assert_eq!(titles(&wt.items), vec!["A", "B", "C"]);
 
-    let first = store.commit("").unwrap();
-    assert_eq!(first.message, "+3 -0");
-    assert_eq!(first.added, 3);
-    assert_eq!(first.removed, 0);
-    assert!(!store.worktree().unwrap().dirty);
-
+    // Detached (no playlist exists yet): create_playlist is how the first
+    // commit gets made, not a standalone commit() call -- see the module
+    // doc on DetachedWorktree.
     let playlist = store
         .create_playlist("daft-mix", PlaylistSource::Worktree)
         .unwrap();
@@ -100,6 +97,12 @@ fn full_flow_worktree_to_commit_to_log_to_diff() {
         store.worktree().unwrap().checked_out.unwrap().id,
         playlist.id
     );
+    assert!(!store.worktree().unwrap().dirty);
+
+    let first = store.log(&playlist.id).unwrap().into_iter().next().unwrap();
+    assert_eq!(first.message, "+3 -0");
+    assert_eq!(first.added, 3);
+    assert_eq!(first.removed, 0);
 
     // Drop B, insert D after A.
     let items = store.worktree().unwrap().items;
@@ -149,17 +152,21 @@ fn checkout_with_dirty_worktree_errors_without_force() {
     let ids = seed_library(&lib, &[("A", "Artist", "Album", 100_000)]);
 
     store.worktree_replace(ids.clone()).unwrap();
-    let commit_a = store.commit("").unwrap();
     let playlist_a = store
         .create_playlist("a", PlaylistSource::Worktree)
         .unwrap();
+    let commit_a = store
+        .log(&playlist_a.id)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
 
-    // Detach from "a" before building up "b", so committing an emptied
-    // worktree below advances a fresh lineage instead of silently moving
-    // "a"'s own head.
+    // Detach from "a" before building up "b", so emptying the worktree and
+    // creating "b" below advances a fresh lineage instead of silently
+    // moving "a"'s own head.
     store.checkout_commit(&commit_a.id).unwrap();
     store.worktree_replace(vec![]).unwrap();
-    store.commit("").unwrap();
     let playlist_b = store
         .create_playlist("b", PlaylistSource::Worktree)
         .unwrap();
@@ -188,10 +195,10 @@ fn checkout_commit_detaches_without_moving_any_head() {
     let (lib, store) = store();
     let ids = seed_library(&lib, &[("A", "Artist", "Album", 100_000)]);
     store.worktree_replace(ids).unwrap();
-    let commit = store.commit("").unwrap();
     let playlist = store
         .create_playlist("a", PlaylistSource::Worktree)
         .unwrap();
+    let commit = store.log(&playlist.id).unwrap().into_iter().next().unwrap();
 
     store.checkout_commit(&commit.id).unwrap();
     let wt = store.worktree().unwrap();
@@ -217,10 +224,10 @@ fn create_playlist_from_an_old_commit_shares_history_without_copying() {
     );
 
     store.worktree_replace(vec![ids[0].clone()]).unwrap();
-    let old_commit = store.commit("").unwrap();
     let main = store
         .create_playlist("main", PlaylistSource::Worktree)
         .unwrap();
+    let old_commit = store.log(&main.id).unwrap().into_iter().next().unwrap();
 
     // Advance main with a second commit.
     store.worktree_replace(ids.clone()).unwrap();
@@ -317,9 +324,136 @@ fn insert_remove_move_with_anchors() {
 }
 
 #[test]
-fn commit_with_no_changes_errors() {
+fn commit_while_detached_errors() {
     let (_lib, store) = store();
+    // Initial state: no playlist has ever been created.
+    assert!(matches!(
+        store.commit(""),
+        Err(PlaylistError::DetachedWorktree)
+    ));
+}
+
+#[test]
+fn commit_while_detached_after_checkout_commit_errors() {
+    let (lib, store) = store();
+    let ids = seed_library(&lib, &[("A", "Artist", "Album", 100_000)]);
+    store.worktree_insert(None, vec![ids[0].clone()]).unwrap();
+    let playlist = store
+        .create_playlist("a", PlaylistSource::Worktree)
+        .unwrap();
+    let commit = store.log(&playlist.id).unwrap().into_iter().next().unwrap();
+
+    store.checkout_commit(&commit.id).unwrap();
+    assert!(store.worktree().unwrap().checked_out.is_none());
+    assert!(matches!(
+        store.commit(""),
+        Err(PlaylistError::DetachedWorktree)
+    ));
+}
+
+#[test]
+fn commit_with_no_net_changes_errors_and_clears_pending_log() {
+    let (_lib, store) = store();
+    // An empty worktree attached to a freshly-created, equally-empty
+    // playlist: nothing to commit even though we're attached.
+    store
+        .create_playlist("a", PlaylistSource::Worktree)
+        .unwrap();
+    assert!(!store.worktree().unwrap().dirty);
     assert!(matches!(store.commit(""), Err(PlaylistError::NoChanges)));
+}
+
+#[test]
+fn insert_then_remove_the_same_item_nets_to_no_change() {
+    let (lib, store) = store();
+    let ids = seed_library(&lib, &[("A", "Artist", "Album", 100_000)]);
+    let playlist = store
+        .create_playlist("a", PlaylistSource::Worktree)
+        .unwrap();
+
+    store.worktree_insert(None, vec![ids[0].clone()]).unwrap();
+    assert!(store.worktree().unwrap().dirty, "mid-flight, it is dirty");
+    let item_id = item_id_of(&store.worktree().unwrap().items, "A");
+    store.worktree_remove(&item_id).unwrap();
+
+    assert!(
+        !store.worktree().unwrap().dirty,
+        "back to exactly the base commit's list"
+    );
+    assert!(matches!(store.commit(""), Err(PlaylistError::NoChanges)));
+    // The playlist's head never moved.
+    assert_eq!(store.log(&playlist.id).unwrap().len(), 1);
+}
+
+#[test]
+fn moving_an_item_back_to_where_it_started_nets_to_no_change() {
+    let (lib, store) = store();
+    let ids = seed_library(
+        &lib,
+        &[
+            ("A", "Artist", "Album", 100_000),
+            ("B", "Artist", "Album", 100_000),
+        ],
+    );
+    store.worktree_replace(ids).unwrap();
+    let playlist = store
+        .create_playlist("a", PlaylistSource::Worktree)
+        .unwrap();
+
+    let items = store.worktree().unwrap().items;
+    let a_id = item_id_of(&items, "A");
+    let b_id = item_id_of(&items, "B");
+
+    store.worktree_move(&a_id, Some(b_id.clone())).unwrap(); // [B, A]
+    assert_eq!(titles(&store.worktree().unwrap().items), vec!["B", "A"]);
+    assert!(store.worktree().unwrap().dirty);
+
+    store.worktree_move(&a_id, None).unwrap(); // back to [A, B]
+    assert_eq!(titles(&store.worktree().unwrap().items), vec!["A", "B"]);
+    assert!(
+        !store.worktree().unwrap().dirty,
+        "same order as the base commit again"
+    );
+    assert!(matches!(store.commit(""), Err(PlaylistError::NoChanges)));
+    assert_eq!(store.log(&playlist.id).unwrap().len(), 1);
+}
+
+#[test]
+fn replacing_with_the_same_list_nets_to_no_change() {
+    let (lib, store) = store();
+    let ids = seed_library(
+        &lib,
+        &[
+            ("A", "Artist", "Album", 100_000),
+            ("B", "Artist", "Album", 100_000),
+        ],
+    );
+    store.worktree_replace(ids.clone()).unwrap();
+    let playlist = store
+        .create_playlist("a", PlaylistSource::Worktree)
+        .unwrap();
+    let item_ids_before: Vec<String> = store
+        .worktree()
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|item| item.item_id)
+        .collect();
+
+    store.worktree_replace(ids).unwrap();
+
+    let wt = store.worktree().unwrap();
+    assert!(
+        !wt.dirty,
+        "replacing with the same recordings changes nothing"
+    );
+    let item_ids_after: Vec<String> = wt.items.into_iter().map(|item| item.item_id).collect();
+    assert_eq!(
+        item_ids_before, item_ids_after,
+        "existing items are reused by recording_id, not recreated"
+    );
+    assert!(matches!(store.commit(""), Err(PlaylistError::NoChanges)));
+    assert_eq!(store.log(&playlist.id).unwrap().len(), 1);
 }
 
 #[test]
@@ -334,6 +468,13 @@ fn replaying_operations_reproduces_the_cache() {
         ],
     );
 
+    // Attach to a (freshly, empty) playlist first -- commit() requires a
+    // checked-out playlist (see DetachedWorktree in the module doc).
+    let playlist = store
+        .create_playlist("p", PlaylistSource::Worktree)
+        .unwrap();
+    assert_eq!(store.log(&playlist.id).unwrap().len(), 1);
+
     store.worktree_insert(None, vec![ids[0].clone()]).unwrap();
     let a_id = item_id_of(&store.worktree().unwrap().items, "A");
     store
@@ -346,6 +487,12 @@ fn replaying_operations_reproduces_the_cache() {
     store.worktree_move(&a_id, None).unwrap();
     store.worktree_remove(&b_id).unwrap();
     let commit = store.commit("mixed ops").unwrap();
+    // The raw pending-op log recorded 5 actions, but what actually gets
+    // persisted is the net: B never existed as far as history is
+    // concerned (inserted and removed in the same session), and A's
+    // round-trip move leaves no trace -- just two inserts.
+    assert_eq!(commit.added, 2);
+    assert_eq!(commit.removed, 0);
 
     let conn = lib.shared_connection();
     let guard = conn.lock().unwrap();
@@ -426,10 +573,10 @@ fn item_becomes_unavailable_after_its_recording_leaves_the_library() {
     let ids = seed_library(&lib, &[("Gone", "Artist", "Album", 100_000)]);
 
     store.worktree_replace(ids.clone()).unwrap();
-    let commit = store.commit("").unwrap();
-    store
+    let playlist = store
         .create_playlist("p", PlaylistSource::Worktree)
         .unwrap();
+    let commit = store.log(&playlist.id).unwrap().into_iter().next().unwrap();
 
     let wt = store.worktree().unwrap();
     assert!(wt.items[0].available);
@@ -630,7 +777,6 @@ fn delete_playlist_detaches_it_from_the_worktree() {
     let (lib, store) = store();
     let ids = seed_library(&lib, &[("A", "Artist", "Album", 100_000)]);
     store.worktree_replace(ids).unwrap();
-    store.commit("").unwrap();
     let playlist = store
         .create_playlist("a", PlaylistSource::Worktree)
         .unwrap();

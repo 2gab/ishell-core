@@ -36,7 +36,44 @@
 //! `recording_id` column doc in `migrations/0002_playlists.sql`. The item
 //! keeps its snapshot (`title`/`artist`/`album`/`duration_ms`, taken at
 //! insertion time) and is reported with `available: false` via
-//! [`ItemRow::recording_id`] becoming `None`.
+//! [`ItemRow::recording_id`] becoming `None`. If a matching recording
+//! (re)appears in a later scan, [`relink_orphaned_items`] -- called by
+//! [`crate::library::Library::finish_scan`] inside its own transaction --
+//! fills `recording_id` back in across every table that carries one,
+//! using the same conservative match the Library's own cross-source dedup
+//! uses (title/effective-artist/album normalized and non-empty, duration
+//! within 2 seconds), minus the fields an item's snapshot never captured
+//! (`track_no`/`disc_no`/`mbid`) -- see that function's doc.
+//!
+//! **Dirty is a property of state, not of a log of actions.** The worktree
+//! is dirty exactly when its materialized item list differs (by `item_id`
+//! and order) from its base commit's materialized list -- see
+//! [`is_dirty`]. Every `worktree_*` mutator still appends to the
+//! `worktree_pending_op` table as it goes (an unnormalized, raw record of
+//! what was actually called, in order), but that log is never consulted to
+//! decide dirtiness or to decide what `commit()` persists -- only
+//! [`relink_orphaned_items`] reads it (to relink items an in-progress
+//! session already touched). `commit()` instead *diffs* the worktree's
+//! current state against its base commit's state ([`compute_net_ops`]) to
+//! get the **net** insert/remove/move operations, so e.g. inserting an
+//! item and then removing it again nets to nothing, a move that ends up
+//! back where it started nets to nothing, and `worktree_replace` with the
+//! exact list already there changes nothing at all (it reuses the
+//! existing items by `recording_id` rather than removing and reinserting
+//! unconditionally) -- all three are simply not dirty, and `commit()`
+//! reports [`PlaylistError::NoChanges`] for them, clearing the by-then
+//! irrelevant pending-op log either way.
+//!
+//! `commit()` only ever advances the playlist that's checked out --
+//! calling it while **detached** (`checked_out` is `None`, including the
+//! very first worktree_state anyone ever builds, before any playlist
+//! exists) is [`PlaylistError::DetachedWorktree`], not a silent no-op:
+//! there would be no playlist to advance. Use
+//! [`PlaylistStore::create_playlist`] with `PlaylistSource::Worktree`
+//! instead, which both computes the same net commit and attaches the
+//! worktree to the playlist it creates (or, if the net is empty, points
+//! the new playlist at the existing base commit without creating a new
+//! one at all).
 //!
 //! **Out of scope for this module** (left to 1.5/2.0, see `docs/core.md`):
 //! merging between playlists/branches, remotes, and sync. `diff()` reports
@@ -47,7 +84,7 @@ mod short;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -65,7 +102,13 @@ pub enum PlaylistError {
     /// The worktree has operations since its last commit/checkout, and the
     /// requested checkout did not opt into discarding them.
     DirtyWorktree,
-    /// `commit()` was called with nothing staged.
+    /// `commit()` was called with no playlist checked out -- there is no
+    /// head to advance. Use `create_playlist(from: PlaylistSource::Worktree)`
+    /// instead, which both commits the net changes and attaches the
+    /// worktree to the playlist it creates.
+    DetachedWorktree,
+    /// `commit()` was called but the worktree's net change relative to its
+    /// base commit is empty (see the module doc on net commits).
     NoChanges,
     /// An `item_id` (or `after_item_id` anchor) does not exist in the
     /// worktree.
@@ -87,6 +130,11 @@ impl fmt::Display for PlaylistError {
             PlaylistError::DirtyWorktree => write!(
                 f,
                 "worktree has changes since its last commit; commit them or retry with force"
+            ),
+            PlaylistError::DetachedWorktree => write!(
+                f,
+                "no playlist is checked out; use create_playlist(from: PlaylistSource::Worktree) \
+                 to commit these changes into a (new) playlist"
             ),
             PlaylistError::NoChanges => {
                 write!(f, "nothing to commit: worktree matches its base commit")
@@ -219,10 +267,13 @@ pub trait PlaylistStore {
     /// Moves `item_id` to right after `after_item_id` (or to the start, if
     /// `None`).
     fn worktree_move(&self, item_id: &str, after_item_id: Option<String>) -> Result<()>;
-    /// Bundles every operation staged since the worktree's base commit into
-    /// a new commit. An empty `message` gets a generated one (`"+added
-    /// -removed"`). Errors with [`PlaylistError::NoChanges`] if the
-    /// worktree isn't dirty.
+    /// Commits the worktree's **net** change relative to its base commit
+    /// (see the module doc) onto the checked-out playlist. An empty
+    /// `message` gets a generated one (`"+added -removed"`). Errors with
+    /// [`PlaylistError::DetachedWorktree`] if no playlist is checked out
+    /// (use [`PlaylistStore::create_playlist`] with
+    /// `PlaylistSource::Worktree` instead), or with
+    /// [`PlaylistError::NoChanges`] if the worktree isn't dirty.
     fn commit(&self, message: &str) -> Result<CommitRow>;
     fn playlists(&self) -> Result<Vec<PlaylistRow>>;
     fn create_playlist(&self, name: &str, from: PlaylistSource) -> Result<PlaylistRow>;
@@ -265,6 +316,11 @@ impl OpKind {
         }
     }
 
+    /// Only needed by `tests::replaying_operations_reproduces_the_cache`,
+    /// which reads `playlist_operation.kind` back out raw to replay it --
+    /// production code only ever writes `kind` via [`OpKind::as_db_str`],
+    /// never reads it back.
+    #[cfg(test)]
     fn from_db_str(value: &str) -> Self {
         match value {
             "insert" => OpKind::Insert,
@@ -274,10 +330,13 @@ impl OpKind {
     }
 }
 
-/// One operation, either freshly staged in memory (about to be written to
-/// `worktree_pending_op`) or loaded back from it/`playlist_operation`.
-/// `recording_id`/`title`/`artist`/`album`/`duration_ms` are only populated
-/// for `Insert`.
+/// One operation: either a raw, unnormalized action about to be appended to
+/// `worktree_pending_op` (an audit trail each `worktree_*` mutator writes,
+/// consulted only for [`relink_orphaned_items`] -- see the module doc), or
+/// one of the normalized **net** operations [`compute_net_ops`] produces,
+/// which is what actually gets persisted to `playlist_operation` on
+/// commit. `recording_id`/`title`/`artist`/`album`/`duration_ms` are only
+/// populated for `Insert`.
 #[derive(Debug, Clone)]
 struct PendingOp {
     kind: OpKind,
@@ -329,28 +388,66 @@ impl PlaylistStore for SqlitePlaylistStore {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
 
-        for item in load_worktree_items(&tx)? {
-            append_pending_op(
-                &tx,
-                &PendingOp {
-                    kind: OpKind::Remove,
-                    item_id: item.item_id,
-                    after_item_id: None,
-                    recording_id: None,
-                    title: None,
-                    artist: None,
-                    album: None,
-                    duration_ms: None,
-                },
-            )?;
+        // Match the target list against what's already there (by
+        // recording_id) so replacing the worktree with content it already
+        // has reuses the existing items verbatim -- same item_ids, same
+        // positions -- instead of removing and reinserting everything
+        // under fresh item_ids, which would always show up as dirty even
+        // when nothing actually changed (see the module doc).
+        let current = load_worktree_items(&tx)?;
+        let current_keys: Vec<String> = current.iter().map(replace_match_key).collect();
+        let target_keys: Vec<String> = recording_ids.iter().map(|id| format!("rec:{id}")).collect();
+        let matched = lcs_indices(
+            &current_keys.iter().collect::<Vec<_>>(),
+            &target_keys.iter().collect::<Vec<_>>(),
+        );
+        let target_to_current: HashMap<usize, usize> =
+            matched.iter().map(|&(i, j)| (j, i)).collect();
+        let matched_current_positions: HashSet<usize> = matched.iter().map(|&(i, _)| i).collect();
+
+        for (i, item) in current.iter().enumerate() {
+            if !matched_current_positions.contains(&i) {
+                append_pending_op(&tx, &remove_op(&item.item_id))?;
+            }
         }
 
-        let mut items = Vec::new();
-        let ops = insert_recordings(&tx, &mut items, None, &recording_ids)?;
-        for op in &ops {
-            append_pending_op(&tx, op)?;
+        let mut new_items = Vec::with_capacity(recording_ids.len());
+        let mut previous: Option<String> = None;
+        for (j, recording_id) in recording_ids.iter().enumerate() {
+            let item = if let Some(&i) = target_to_current.get(&j) {
+                current[i].clone()
+            } else {
+                let (title, artist, album, duration_ms) =
+                    fetch_recording_snapshot(&tx, recording_id)?;
+                let item_id = ulid::new_ulid();
+                append_pending_op(
+                    &tx,
+                    &PendingOp {
+                        kind: OpKind::Insert,
+                        item_id: item_id.clone(),
+                        after_item_id: previous.clone(),
+                        recording_id: Some(recording_id.clone()),
+                        title: Some(title.clone()),
+                        artist: artist.clone(),
+                        album: album.clone(),
+                        duration_ms,
+                    },
+                )?;
+                ItemRow {
+                    available: true,
+                    item_id,
+                    recording_id: Some(recording_id.clone()),
+                    title,
+                    artist,
+                    album,
+                    duration_ms,
+                }
+            };
+            previous = Some(item.item_id.clone());
+            new_items.push(item);
         }
-        rewrite_worktree_items(&tx, &items)?;
+
+        rewrite_worktree_items(&tx, &new_items)?;
 
         tx.commit()?;
         Ok(())
@@ -382,19 +479,7 @@ impl PlaylistStore for SqlitePlaylistStore {
         let mut items = load_worktree_items(&tx)?;
         let pos = position_of(&items, item_id).ok_or(PlaylistError::UnknownItem)?;
         items.remove(pos);
-        append_pending_op(
-            &tx,
-            &PendingOp {
-                kind: OpKind::Remove,
-                item_id: item_id.to_string(),
-                after_item_id: None,
-                recording_id: None,
-                title: None,
-                artist: None,
-                album: None,
-                duration_ms: None,
-            },
-        )?;
+        append_pending_op(&tx, &remove_op(item_id))?;
         rewrite_worktree_items(&tx, &items)?;
 
         tx.commit()?;
@@ -442,37 +527,39 @@ impl PlaylistStore for SqlitePlaylistStore {
         let tx = conn.unchecked_transaction()?;
         let now = now_unix_ms();
 
-        let ops = load_pending_ops(&tx)?;
-        if ops.is_empty() {
-            return Err(PlaylistError::NoChanges);
-        }
-
-        let parent: Option<String> = tx.query_row(
-            "SELECT base_commit_id FROM worktree WHERE id = 1",
+        let checked_out: Option<String> = tx.query_row(
+            "SELECT checked_out_playlist_id FROM worktree WHERE id = 1",
             [],
             |row| row.get(0),
         )?;
-        let items = load_worktree_items(&tx)?;
+        let playlist_id = checked_out.ok_or(PlaylistError::DetachedWorktree)?;
+
+        let (base, base_items) = base_state(&tx)?;
+        let current = load_worktree_items(&tx)?;
+        let net_ops = compute_net_ops(&base_items, &current);
+
+        if net_ops.is_empty() {
+            // Nothing survived normalization (e.g. an insert immediately
+            // undone by a remove): clear the now-stale pending-op log and
+            // report it as a no-op, same as a worktree that was never
+            // touched -- see the module doc.
+            tx.execute("DELETE FROM worktree_pending_op", [])?;
+            tx.commit()?;
+            return Err(PlaylistError::NoChanges);
+        }
+
         let commit_row =
-            create_commit_row(&tx, parent.as_deref(), Some(message), &ops, &items, now)?;
+            create_commit_row(&tx, base.as_deref(), Some(message), &net_ops, &current, now)?;
 
         tx.execute("DELETE FROM worktree_pending_op", [])?;
         tx.execute(
             "UPDATE worktree SET base_commit_id = ?1 WHERE id = 1",
             [&commit_row.id],
         )?;
-
-        let checked_out: Option<String> = tx.query_row(
-            "SELECT checked_out_playlist_id FROM worktree WHERE id = 1",
-            [],
-            |row| row.get(0),
+        tx.execute(
+            "UPDATE playlist SET head_commit_id = ?1, updated_at = ?2 WHERE id = ?3",
+            (&commit_row.id, now, &playlist_id),
         )?;
-        if let Some(playlist_id) = checked_out {
-            tx.execute(
-                "UPDATE playlist SET head_commit_id = ?1, updated_at = ?2 WHERE id = ?3",
-                (&commit_row.id, now, &playlist_id),
-            )?;
-        }
 
         tx.commit()?;
         Ok(commit_row)
@@ -515,13 +602,11 @@ impl PlaylistStore for SqlitePlaylistStore {
 
         let head_commit_id = match &from {
             PlaylistSource::Worktree => {
-                let ops = load_pending_ops(&tx)?;
-                let base: Option<String> = tx.query_row(
-                    "SELECT base_commit_id FROM worktree WHERE id = 1",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if ops.is_empty() {
+                let (base, base_items) = base_state(&tx)?;
+                let current = load_worktree_items(&tx)?;
+                let net_ops = compute_net_ops(&base_items, &current);
+
+                let head_commit_id = if net_ops.is_empty() {
                     match base {
                         Some(existing) => existing,
                         None => {
@@ -531,8 +616,7 @@ impl PlaylistStore for SqlitePlaylistStore {
                             // point at, exactly like `git commit
                             // --allow-empty` as the very first commit of a
                             // repository.
-                            let items = load_worktree_items(&tx)?;
-                            let commit = create_commit_row(&tx, None, None, &[], &items, now)?;
+                            let commit = create_commit_row(&tx, None, None, &[], &current, now)?;
                             tx.execute(
                                 "UPDATE worktree SET base_commit_id = ?1 WHERE id = 1",
                                 [&commit.id],
@@ -541,15 +625,16 @@ impl PlaylistStore for SqlitePlaylistStore {
                         }
                     }
                 } else {
-                    let items = load_worktree_items(&tx)?;
-                    let commit = create_commit_row(&tx, base.as_deref(), None, &ops, &items, now)?;
-                    tx.execute("DELETE FROM worktree_pending_op", [])?;
+                    let commit =
+                        create_commit_row(&tx, base.as_deref(), None, &net_ops, &current, now)?;
                     tx.execute(
                         "UPDATE worktree SET base_commit_id = ?1 WHERE id = 1",
                         [&commit.id],
                     )?;
                     commit.id
-                }
+                };
+                tx.execute("DELETE FROM worktree_pending_op", [])?;
+                head_commit_id
             }
             PlaylistSource::Commit(commit_id) => {
                 let exists: Option<String> = tx
@@ -738,12 +823,37 @@ impl PlaylistStore for SqlitePlaylistStore {
     }
 }
 
-fn is_dirty(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM worktree_pending_op)",
+/// The worktree's base commit id and its materialized item list (`[]` when
+/// there is no base yet -- a worktree that has never been committed or
+/// checked out).
+fn base_state(conn: &Connection) -> Result<(Option<String>, Vec<ItemRow>)> {
+    let base: Option<String> = conn.query_row(
+        "SELECT base_commit_id FROM worktree WHERE id = 1",
         [],
         |row| row.get(0),
-    )?)
+    )?;
+    let items = match &base {
+        Some(id) => load_commit_items(conn, id)?,
+        None => Vec::new(),
+    };
+    Ok((base, items))
+}
+
+fn item_id_sequence(items: &[ItemRow]) -> Vec<&str> {
+    items.iter().map(|item| item.item_id.as_str()).collect()
+}
+
+/// Dirty is a property of **state**, not of the `worktree_pending_op` log:
+/// the worktree is dirty exactly when its materialized item list differs
+/// (by `item_id` and order) from its base commit's materialized list. This
+/// means operations that cancel out (insert then remove the same item, a
+/// move that ends up back where it started, a `worktree_replace` with the
+/// list it already had) are never dirty, even though they did append to
+/// the pending-op log -- see the module doc and [`compute_net_ops`].
+fn is_dirty(conn: &Connection) -> Result<bool> {
+    let (_, base_items) = base_state(conn)?;
+    let current = load_worktree_items(conn)?;
+    Ok(item_id_sequence(&base_items) != item_id_sequence(&current))
 }
 
 fn position_of(items: &[ItemRow], item_id: &str) -> Option<usize> {
@@ -826,28 +936,6 @@ fn write_commit_items(tx: &Transaction, commit_id: &str, items: &[ItemRow]) -> R
     Ok(())
 }
 
-fn load_pending_ops(conn: &Connection) -> Result<Vec<PendingOp>> {
-    let mut statement = conn.prepare(
-        "SELECT kind, item_id, after_item_id, recording_id, title, artist, album, duration_ms
-         FROM worktree_pending_op ORDER BY seq",
-    )?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok(PendingOp {
-                kind: OpKind::from_db_str(&row.get::<_, String>(0)?),
-                item_id: row.get(1)?,
-                after_item_id: row.get(2)?,
-                recording_id: row.get(3)?,
-                title: row.get(4)?,
-                artist: row.get(5)?,
-                album: row.get(6)?,
-                duration_ms: row.get(7)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
-}
-
 fn append_pending_op(tx: &Transaction, op: &PendingOp) -> Result<()> {
     tx.execute(
         "INSERT INTO worktree_pending_op
@@ -880,6 +968,18 @@ fn fetch_recording_snapshot(conn: &Connection, recording_id: &str) -> Result<Rec
         )
         .optional()?;
     row.ok_or(PlaylistError::UnknownRecording)
+}
+
+/// `worktree_replace`'s matching key for an existing item: its
+/// `recording_id` when it has one, otherwise a key that can never match
+/// anything (an orphaned item, with no `recording_id`, never gets reused --
+/// there's no `recording_id` in the target list it could legitimately
+/// match).
+fn replace_match_key(item: &ItemRow) -> String {
+    match &item.recording_id {
+        Some(recording_id) => format!("rec:{recording_id}"),
+        None => format!("orphan:{}", item.item_id),
+    }
 }
 
 /// Inserts `recording_ids` in order into `items` (an in-memory worktree
@@ -931,6 +1031,80 @@ fn insert_recordings(
     }
 
     Ok(ops)
+}
+
+/// The minimal insert/remove/move operations (anchored by `item_id`) that
+/// replay `base` into `current` -- what `commit()` actually persists to
+/// `playlist_operation`, as opposed to the raw, unnormalized
+/// `worktree_pending_op` log. Computed from the two materialized states
+/// rather than by canceling pairs out of that raw log: that log can contain
+/// an insert whose item is later removed, with *other* ops anchored to it
+/// in between (e.g. insert A, insert B after A, remove A) -- canceling the
+/// insert/remove pair textually would leave B's anchor dangling. Diffing
+/// the final materialized states instead sidesteps the problem entirely,
+/// since `current` (like any `*_item` cache) only ever holds absolute
+/// positions, never anchors, so there is nothing to dangle: the derived
+/// ops for the example above are simply `insert(B, after: None)`, with no
+/// trace of A. See the module doc.
+fn compute_net_ops(base: &[ItemRow], current: &[ItemRow]) -> Vec<PendingOp> {
+    let base_ids: Vec<&String> = base.iter().map(|item| &item.item_id).collect();
+    let current_ids: Vec<&String> = current.iter().map(|item| &item.item_id).collect();
+    let base_id_set: HashSet<&str> = base.iter().map(|item| item.item_id.as_str()).collect();
+    let current_id_set: HashSet<&str> = current.iter().map(|item| item.item_id.as_str()).collect();
+
+    let matched = lcs_indices(&base_ids, &current_ids);
+    let matched_current_positions: HashSet<usize> = matched.iter().map(|&(_, j)| j).collect();
+
+    let mut ops = Vec::new();
+
+    for item in base {
+        if !current_id_set.contains(item.item_id.as_str()) {
+            ops.push(remove_op(&item.item_id));
+        }
+    }
+
+    let mut previous: Option<String> = None;
+    for (position, item) in current.iter().enumerate() {
+        if !base_id_set.contains(item.item_id.as_str()) {
+            ops.push(PendingOp {
+                kind: OpKind::Insert,
+                item_id: item.item_id.clone(),
+                after_item_id: previous.clone(),
+                recording_id: item.recording_id.clone(),
+                title: Some(item.title.clone()),
+                artist: item.artist.clone(),
+                album: item.album.clone(),
+                duration_ms: item.duration_ms,
+            });
+        } else if !matched_current_positions.contains(&position) {
+            ops.push(PendingOp {
+                kind: OpKind::Move,
+                item_id: item.item_id.clone(),
+                after_item_id: previous.clone(),
+                recording_id: None,
+                title: None,
+                artist: None,
+                album: None,
+                duration_ms: None,
+            });
+        }
+        previous = Some(item.item_id.clone());
+    }
+
+    ops
+}
+
+fn remove_op(item_id: &str) -> PendingOp {
+    PendingOp {
+        kind: OpKind::Remove,
+        item_id: item_id.to_string(),
+        after_item_id: None,
+        recording_id: None,
+        title: None,
+        artist: None,
+        album: None,
+        duration_ms: None,
+    }
 }
 
 /// Creates a new commit row (and its `playlist_operation`/

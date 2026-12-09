@@ -28,6 +28,7 @@ use crate::library::LibraryIndex;
 pub enum PlaylistError {
     Database { detail: String },
     DirtyWorktree,
+    DetachedWorktree,
     NoChanges,
     UnknownItem,
     UnknownPlaylist,
@@ -41,6 +42,10 @@ impl std::fmt::Display for PlaylistError {
         match self {
             PlaylistError::Database { detail } => write!(f, "playlist database error: {detail}"),
             PlaylistError::DirtyWorktree => write!(f, "worktree has uncommitted changes"),
+            PlaylistError::DetachedWorktree => write!(
+                f,
+                "no playlist is checked out; use createPlaylist(from: Worktree) instead"
+            ),
             PlaylistError::NoChanges => write!(f, "nothing to commit"),
             PlaylistError::UnknownItem => write!(f, "unknown item"),
             PlaylistError::UnknownPlaylist => write!(f, "unknown playlist"),
@@ -56,6 +61,7 @@ impl From<playlist::PlaylistError> for PlaylistError {
         match error {
             playlist::PlaylistError::Database(detail) => PlaylistError::Database { detail },
             playlist::PlaylistError::DirtyWorktree => PlaylistError::DirtyWorktree,
+            playlist::PlaylistError::DetachedWorktree => PlaylistError::DetachedWorktree,
             playlist::PlaylistError::NoChanges => PlaylistError::NoChanges,
             playlist::PlaylistError::UnknownItem => PlaylistError::UnknownItem,
             playlist::PlaylistError::UnknownPlaylist => PlaylistError::UnknownPlaylist,
