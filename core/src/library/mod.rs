@@ -140,6 +140,12 @@ pub struct ScanSummary {
     pub added: u32,
     pub updated: u32,
     pub removed: u32,
+    /// How many playlist items (across the worktree and every commit's
+    /// cache/operations -- see [`crate::playlist::relink_orphaned_items`])
+    /// got their `recording_id` filled back in because this scan brought
+    /// back a matching recording. 0 whenever no playlist tables reference
+    /// an orphaned item that matches, which is the common case.
+    pub relinked: u32,
 }
 
 /// One file as reported by the Android-side scanner for a given source. Not
@@ -373,12 +379,19 @@ impl Library {
             [],
         )? as u32;
 
+        // Now that this scan has settled which recordings exist, see if
+        // any playlist item orphaned by an earlier scan (its recording
+        // gone, see docs/adr/0002-identity-vs-sources.md) matches one that
+        // just (re)appeared -- see crate::playlist::relink_orphaned_items.
+        let relinked = crate::playlist::relink_orphaned_items(&tx)?;
+
         tx.commit()?;
 
         Ok(ScanSummary {
             added: counters.added,
             updated: counters.updated,
             removed,
+            relinked,
         })
     }
 

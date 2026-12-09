@@ -100,6 +100,7 @@ pub struct ScanSummary {
     pub added: u32,
     pub updated: u32,
     pub removed: u32,
+    pub relinked: u32,
 }
 
 #[derive(uniffi::Record, Debug, Clone)]
@@ -312,6 +313,7 @@ impl LibraryIndex {
             added: summary.added,
             updated: summary.updated,
             removed: summary.removed,
+            relinked: summary.relinked,
         })
     }
 

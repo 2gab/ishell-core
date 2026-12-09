@@ -1406,3 +1406,110 @@ fn diff_items(items_a: Vec<ItemRow>, items_b: Vec<ItemRow>, same_history: bool) 
 
     Diff { lines, unchanged }
 }
+
+/// The tables that carry a `recording_id` + snapshot and can have items
+/// orphaned by a recording leaving the library -- see
+/// [`relink_orphaned_items`].
+const TABLES_WITH_RECORDING_SNAPSHOTS: &[&str] = &[
+    "worktree_item",
+    "playlist_commit_item",
+    "playlist_operation",
+    "worktree_pending_op",
+];
+
+/// Re-links items whose `recording_id` was cleared (the recording they
+/// pointed at left the library, via the `ON DELETE SET NULL` on
+/// `recording_id` -- see `migrations/0002_playlists.sql`) to a recording
+/// that has (re)appeared and matches their insertion-time snapshot. Called
+/// by [`crate::library::Library::finish_scan`], inside its own
+/// transaction, right after it has settled which recordings exist for that
+/// scan -- "a step called by it", per the module doc, so that
+/// `library::mod` never needs to know these tables exist.
+///
+/// The match is the same conservative rule as the Library's own
+/// cross-source dedup (title, effective artist, and album, normalized and
+/// non-empty; duration within 2 seconds) -- but **not** identical: an
+/// item's snapshot only ever captured `title`/`artist`/`album`/
+/// `duration_ms` (see [`insert_recordings`]), never `track_no`/`disc_no`/
+/// `mbid`, so those simply aren't part of this match (there is nothing on
+/// the item side to compare them against). A match is necessarily looser
+/// than the Library's, which does have those fields on both sides.
+///
+/// Returns how many items were relinked, across all four tables, for
+/// [`crate::library::ScanSummary::relinked`].
+pub(crate) fn relink_orphaned_items(tx: &Transaction) -> rusqlite::Result<u32> {
+    let mut relinked = 0u32;
+    for table in TABLES_WITH_RECORDING_SNAPSHOTS {
+        relinked += relink_orphans_in(tx, table)?;
+    }
+    Ok(relinked)
+}
+
+fn relink_orphans_in(tx: &Transaction, table: &str) -> rusqlite::Result<u32> {
+    // `title IS NOT NULL` doubles as "this row actually carries a
+    // snapshot": on playlist_operation/worktree_pending_op, remove/move
+    // rows always have a NULL title (and recording_id), so this excludes
+    // them without needing to check `kind` separately.
+    /// `(rowid, title, artist, album, duration_ms)` of one candidate row.
+    type OrphanRow = (i64, String, Option<String>, Option<String>, Option<i64>);
+
+    let orphans: Vec<OrphanRow> = {
+        let mut statement = tx.prepare(&format!(
+            "SELECT rowid, title, artist, album, duration_ms FROM {table}
+             WHERE recording_id IS NULL AND title IS NOT NULL"
+        ))?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut relinked = 0u32;
+    for (rowid, title, artist, album, duration_ms) in orphans {
+        let title_sort = normalize::sort_key(&title);
+        let artist_sort = artist
+            .as_deref()
+            .map(normalize::sort_key)
+            .unwrap_or_default();
+        let album_sort = album
+            .as_deref()
+            .map(normalize::sort_key)
+            .unwrap_or_default();
+        if title_sort.is_empty() || artist_sort.is_empty() || album_sort.is_empty() {
+            // An untagged/sparsely-tagged track never relinks -- same
+            // conservative stance as the Library's own dedup never
+            // matching on NULL/empty fields.
+            continue;
+        }
+        let Some(duration_ms) = duration_ms else {
+            continue;
+        };
+
+        let matched: Option<String> = tx
+            .query_row(
+                "SELECT id FROM recording
+                 WHERE title_sort = ?1 AND effective_artist_sort = ?2 AND album_sort = ?3
+                   AND duration_ms IS NOT NULL AND ABS(duration_ms - ?4) <= 2000
+                 ORDER BY id LIMIT 1",
+                (&title_sort, &artist_sort, &album_sort, duration_ms),
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(recording_id) = matched {
+            tx.execute(
+                &format!("UPDATE {table} SET recording_id = ?1 WHERE rowid = ?2"),
+                (recording_id, rowid),
+            )?;
+            relinked += 1;
+        }
+    }
+    Ok(relinked)
+}
