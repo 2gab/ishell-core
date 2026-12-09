@@ -13,4 +13,5 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 ishell-core = { path = "../core" }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 uniffi = "0.33"

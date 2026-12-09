@@ -32,12 +32,13 @@
 //! across devices and accounts.
 
 mod migrations;
-mod normalize;
-mod ulid;
+
+use crate::normalize;
+use crate::ulid;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, Row};
 
@@ -139,6 +140,12 @@ pub struct ScanSummary {
     pub added: u32,
     pub updated: u32,
     pub removed: u32,
+    /// How many playlist items (across the worktree and every commit's
+    /// cache/operations -- see [`crate::playlist::relink_orphaned_items`])
+    /// got their `recording_id` filled back in because this scan brought
+    /// back a matching recording. 0 whenever no playlist tables reference
+    /// an orphaned item that matches, which is the common case.
+    pub relinked: u32,
 }
 
 /// One file as reported by the Android-side scanner for a given source. Not
@@ -259,21 +266,19 @@ fn effective_artist(album_artist: &Option<String>, artist: &Option<String>) -> S
         .to_string()
 }
 
-fn now_unix_ms() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}
+use crate::now_unix_ms;
 
-/// The on-device music library: one SQLite database, one protected
+/// The on-device library database: one SQLite file, one shared, protected
 /// connection. `&self` methods lock internally, so `Library` is safe to
 /// share (e.g. as an `Arc<Library>` across uniffi's FFI boundary) and call
 /// from multiple threads concurrently; calls simply queue behind the lock
-/// rather than racing.
+/// rather than racing. The connection is reference-counted (see
+/// [`Library::shared_connection`]) so other modules that read/write the same
+/// database file -- today, [`crate::playlist::SqlitePlaylistStore`], which
+/// joins against the `recording` table -- use this same connection instead
+/// of opening a second one.
 pub struct Library {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
     active_scans: Mutex<HashMap<(String, i64), ScanCounters>>,
 }
 
@@ -287,9 +292,17 @@ impl Library {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         migrations::apply(&conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
             active_scans: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The `Arc` behind this `Library`'s connection, for other in-process
+    /// modules that need to read/write the same database -- see the struct
+    /// doc. Not meant for `core-ffi` to hand out raw SQL access; it exists
+    /// only so sibling modules in `core` can share one connection.
+    pub fn shared_connection(&self) -> Arc<Mutex<Connection>> {
+        self.conn.clone()
     }
 
     pub fn begin_scan(&self, source: SourceDescriptor) -> Result<ScanId> {
@@ -366,12 +379,19 @@ impl Library {
             [],
         )? as u32;
 
+        // Now that this scan has settled which recordings exist, see if
+        // any playlist item orphaned by an earlier scan (its recording
+        // gone, see docs/adr/0002-identity-vs-sources.md) matches one that
+        // just (re)appeared -- see crate::playlist::relink_orphaned_items.
+        let relinked = crate::playlist::relink_orphaned_items(&tx)?;
+
         tx.commit()?;
 
         Ok(ScanSummary {
             added: counters.added,
             updated: counters.updated,
             removed,
+            relinked,
         })
     }
 

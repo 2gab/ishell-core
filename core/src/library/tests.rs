@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::*;
+use crate::playlist::{PlaylistSource, PlaylistStore, SqlitePlaylistStore};
 
 fn track(uri: &str, title: &str, artist: &str, album: &str, track_no: i64) -> ScannedTrack {
     ScannedTrack {
@@ -48,7 +49,8 @@ fn initial_scan_indexes_every_track() {
         ScanSummary {
             added: 2,
             updated: 0,
-            removed: 0
+            removed: 0,
+            relinked: 0,
         }
     );
     let tracks = lib.tracks("Artist", Some("Album")).unwrap();
@@ -76,7 +78,8 @@ fn rescan_detects_new_changed_and_removed_files() {
         ScanSummary {
             added: 2,
             updated: 0,
-            removed: 0
+            removed: 0,
+            relinked: 0,
         }
     );
 
@@ -98,7 +101,8 @@ fn rescan_detects_new_changed_and_removed_files() {
         ScanSummary {
             added: 1,
             updated: 1,
-            removed: 1
+            removed: 1,
+            relinked: 0,
         }
     );
 
@@ -145,7 +149,8 @@ fn two_sources_same_track_is_one_recording_two_locations() {
         ScanSummary {
             added: 0,
             updated: 0,
-            removed: 0
+            removed: 0,
+            relinked: 0,
         }
     );
 
@@ -304,7 +309,8 @@ fn untagged_tracks_with_same_title_never_dedup() {
         ScanSummary {
             added: 1,
             updated: 0,
-            removed: 0
+            removed: 0,
+            relinked: 0,
         }
     );
     assert_eq!(lib.tracks("unknown artist", None).unwrap().len(), 2);
@@ -329,7 +335,8 @@ fn same_source_never_dedups_even_with_identical_tags() {
         ScanSummary {
             added: 2,
             updated: 0,
-            removed: 0
+            removed: 0,
+            relinked: 0,
         }
     );
     assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);
@@ -363,7 +370,8 @@ fn cross_source_dedup_tolerates_small_duration_difference() {
         ScanSummary {
             added: 0,
             updated: 0,
-            removed: 0
+            removed: 0,
+            relinked: 0,
         }
     );
     let tracks = lib.tracks("Artist", Some("Album")).unwrap();
@@ -399,7 +407,8 @@ fn cross_source_dedup_rejects_large_duration_difference() {
         ScanSummary {
             added: 1,
             updated: 0,
-            removed: 0
+            removed: 0,
+            relinked: 0,
         }
     );
     assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);
@@ -433,7 +442,8 @@ fn cross_source_dedup_rejects_mismatched_mbid() {
         ScanSummary {
             added: 1,
             updated: 0,
-            removed: 0
+            removed: 0,
+            relinked: 0,
         }
     );
     assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);
@@ -569,4 +579,147 @@ fn load_test_10k_tracks_in_batches_of_500() {
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
     let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+}
+
+#[test]
+fn removing_then_rescanning_a_source_relinks_playlist_items_to_the_new_recording() {
+    let lib = Library::open(":memory:").unwrap();
+
+    // "Gone" lives alone in its own removable source; "Stays" lives in a
+    // separate source that's never touched, so the test can confirm the
+    // relink doesn't disturb anything else's position/snapshot.
+    let scan_a = lib.begin_scan(mediastore("removable")).unwrap();
+    lib.upsert_batch(
+        &scan_a,
+        vec![track("content://gone", "Gone", "Artist", "Album", 1)],
+    )
+    .unwrap();
+    lib.finish_scan(scan_a).unwrap();
+
+    let scan_b = lib.begin_scan(mediastore("stays")).unwrap();
+    lib.upsert_batch(
+        &scan_b,
+        vec![track("content://stays", "Stays", "Artist", "Album", 2)],
+    )
+    .unwrap();
+    lib.finish_scan(scan_b).unwrap();
+
+    let tracks = lib.tracks("Artist", Some("Album")).unwrap();
+    let gone_recording_id = tracks
+        .iter()
+        .find(|t| t.title == "Gone")
+        .unwrap()
+        .id
+        .clone();
+    let stays_recording_id = tracks
+        .iter()
+        .find(|t| t.title == "Stays")
+        .unwrap()
+        .id
+        .clone();
+
+    let store = SqlitePlaylistStore::new(lib.shared_connection());
+    store
+        .worktree_replace(vec![gone_recording_id.clone(), stays_recording_id])
+        .unwrap();
+    let playlist = store
+        .create_playlist("p", PlaylistSource::Worktree)
+        .unwrap();
+
+    let items_before = store.worktree().unwrap().items;
+    assert_eq!(
+        items_before
+            .iter()
+            .map(|i| i.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Gone", "Stays"]
+    );
+    assert!(items_before.iter().all(|item| item.available));
+    let gone_item_id = items_before[0].item_id.clone();
+
+    // Remove the "removable" source: only "Gone" becomes unavailable.
+    let removable_source = lib
+        .sources()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.root == "removable")
+        .unwrap()
+        .id;
+    lib.remove_source(&removable_source).unwrap();
+    let items = store.worktree().unwrap().items;
+    assert!(!items[0].available);
+    assert!(items[1].available, "Stays was never touched");
+
+    // Re-scan the exact same file back in under a brand new source: a
+    // fresh recording_id, but identical normalized title/artist/album and
+    // duration within tolerance -- finish_scan should relink the orphaned
+    // item to it.
+    let scan_c = lib.begin_scan(mediastore("removable-again")).unwrap();
+    lib.upsert_batch(
+        &scan_c,
+        vec![track("content://gone-again", "Gone", "Artist", "Album", 1)],
+    )
+    .unwrap();
+    let summary = lib.finish_scan(scan_c).unwrap();
+    assert_eq!(summary.added, 1);
+    assert_eq!(
+        summary.relinked, 3,
+        "worktree_item + playlist_commit_item + playlist_operation \
+         (worktree_pending_op was already empty, consumed by create_playlist)"
+    );
+
+    let items = store.worktree().unwrap().items;
+    assert_eq!(
+        items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(),
+        vec!["Gone", "Stays"],
+        "positions unchanged"
+    );
+    assert!(items[0].available, "relinked");
+    assert_eq!(items[0].item_id, gone_item_id, "same item, just reattached");
+    assert_ne!(
+        items[0].recording_id.as_deref(),
+        Some(gone_recording_id.as_str()),
+        "a genuinely new recording_id, not the deleted original"
+    );
+    assert!(items[1].available);
+
+    assert_eq!(store.log(&playlist.id).unwrap().len(), 1, "no new commit");
+}
+
+#[test]
+fn untagged_track_never_relinks() {
+    let lib = Library::open(":memory:").unwrap();
+    let scan = lib.begin_scan(mediastore("primary")).unwrap();
+    let mut untagged = track("content://1", "Mystery", "Artist", "Album", 1);
+    untagged.artist = None;
+    untagged.album = None;
+    lib.upsert_batch(&scan, vec![untagged]).unwrap();
+    lib.finish_scan(scan).unwrap();
+
+    let recording_id = lib.tracks("unknown artist", None).unwrap()[0].id.clone();
+
+    let store = SqlitePlaylistStore::new(lib.shared_connection());
+    store.worktree_insert(None, vec![recording_id]).unwrap();
+    store
+        .create_playlist("p", PlaylistSource::Worktree)
+        .unwrap();
+
+    let source_id = lib.sources().unwrap()[0].id.clone();
+    lib.remove_source(&source_id).unwrap();
+    assert!(!store.worktree().unwrap().items[0].available);
+
+    // Re-add an equally untagged track under the same title: without a
+    // non-empty artist/album on the item's own snapshot, there is nothing
+    // concrete to match against (see relink_orphans_in's doc), so it must
+    // never relink, no matter how many times the same untagged title shows
+    // up again.
+    let scan2 = lib.begin_scan(mediastore("primary-again")).unwrap();
+    let mut untagged_again = track("content://1-again", "Mystery", "Artist", "Album", 1);
+    untagged_again.artist = None;
+    untagged_again.album = None;
+    lib.upsert_batch(&scan2, vec![untagged_again]).unwrap();
+    let summary = lib.finish_scan(scan2).unwrap();
+
+    assert_eq!(summary.relinked, 0);
+    assert!(!store.worktree().unwrap().items[0].available);
 }

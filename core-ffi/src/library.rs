@@ -100,6 +100,7 @@ pub struct ScanSummary {
     pub added: u32,
     pub updated: u32,
     pub removed: u32,
+    pub relinked: u32,
 }
 
 #[derive(uniffi::Record, Debug, Clone)]
@@ -267,6 +268,18 @@ pub struct LibraryIndex {
     inner: CoreLibrary,
 }
 
+impl LibraryIndex {
+    /// Not part of the uniffi-exported API (an `Arc<Mutex<Connection>>`
+    /// isn't FFI-safe): used only within `core-ffi`, by
+    /// `playlist::open_playlist_store`, to share this `Library`'s
+    /// connection with a `SqlitePlaylistStore` -- see that module's doc.
+    pub(crate) fn shared_connection(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<rusqlite::Connection>> {
+        self.inner.shared_connection()
+    }
+}
+
 #[uniffi::export]
 impl LibraryIndex {
     pub fn begin_scan(&self, source: SourceDescriptor) -> Result<ScanId> {
@@ -300,6 +313,7 @@ impl LibraryIndex {
             added: summary.added,
             updated: summary.updated,
             removed: summary.removed,
+            relinked: summary.relinked,
         })
     }
 
