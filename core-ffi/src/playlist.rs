@@ -35,6 +35,7 @@ pub enum PlaylistError {
     UnknownCommit,
     UnknownRecording,
     DuplicateName,
+    PlaylistCheckedOut,
 }
 
 impl std::fmt::Display for PlaylistError {
@@ -52,6 +53,10 @@ impl std::fmt::Display for PlaylistError {
             PlaylistError::UnknownCommit => write!(f, "unknown commit"),
             PlaylistError::UnknownRecording => write!(f, "unknown recording"),
             PlaylistError::DuplicateName => write!(f, "a playlist with that name already exists"),
+            PlaylistError::PlaylistCheckedOut => write!(
+                f,
+                "playlist is checked out; use worktreeInsert and commit instead"
+            ),
         }
     }
 }
@@ -68,6 +73,7 @@ impl From<playlist::PlaylistError> for PlaylistError {
             playlist::PlaylistError::UnknownCommit => PlaylistError::UnknownCommit,
             playlist::PlaylistError::UnknownRecording => PlaylistError::UnknownRecording,
             playlist::PlaylistError::DuplicateName => PlaylistError::DuplicateName,
+            playlist::PlaylistError::PlaylistCheckedOut => PlaylistError::PlaylistCheckedOut,
         }
     }
 }
@@ -164,6 +170,7 @@ impl From<playlist::Worktree> for Worktree {
 pub enum PlaylistSource {
     Worktree,
     Commit { id: String },
+    Empty,
 }
 
 impl From<PlaylistSource> for playlist::PlaylistSource {
@@ -171,6 +178,7 @@ impl From<PlaylistSource> for playlist::PlaylistSource {
         match source {
             PlaylistSource::Worktree => playlist::PlaylistSource::Worktree,
             PlaylistSource::Commit { id } => playlist::PlaylistSource::Commit(id),
+            PlaylistSource::Empty => playlist::PlaylistSource::Empty,
         }
     }
 }
@@ -311,6 +319,21 @@ impl PlaylistStoreHandle {
         Ok(())
     }
 
+    /// Appends `recording_ids` to the end of a playlist that is **not**
+    /// checked out, as one new commit, without touching the worktree. For
+    /// the checked-out playlist this is `PlaylistCheckedOut`; use
+    /// `worktree_insert` + `commit` there.
+    pub fn append_to_playlist(
+        &self,
+        playlist_id: String,
+        recording_ids: Vec<String>,
+    ) -> Result<CommitRow> {
+        Ok(self
+            .inner
+            .append_to_playlist(&playlist_id, recording_ids)?
+            .into())
+    }
+
     pub fn checkout(&self, playlist_id: String, force: bool) -> Result<()> {
         self.inner.checkout(&playlist_id, force)?;
         Ok(())
@@ -332,5 +355,35 @@ impl PlaylistStoreHandle {
 
     pub fn diff(&self, a: PlaylistRef, b: PlaylistRef) -> Result<Diff> {
         Ok(self.inner.diff(a.into(), b.into())?.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::open_library;
+
+    #[test]
+    fn empty_source_duplicate_name_and_checked_out_append_cross_the_ffi() {
+        let library = open_library(":memory:".to_string()).unwrap();
+        let store = open_playlist_store(library);
+
+        let empty = store
+            .create_playlist("mix".to_string(), PlaylistSource::Empty)
+            .unwrap();
+        assert_eq!(empty.track_count, 0);
+        assert_eq!(
+            store.create_playlist("mix".to_string(), PlaylistSource::Empty),
+            Err(PlaylistError::DuplicateName)
+        );
+        assert_eq!(store.playlists().unwrap(), vec![empty]);
+
+        let attached = store
+            .create_playlist("queue".to_string(), PlaylistSource::Worktree)
+            .unwrap();
+        assert_eq!(
+            store.append_to_playlist(attached.id, vec!["any".to_string()]),
+            Err(PlaylistError::PlaylistCheckedOut)
+        );
     }
 }
