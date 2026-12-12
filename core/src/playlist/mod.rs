@@ -75,6 +75,15 @@
 //! the new playlist at the existing base commit without creating a new
 //! one at all).
 //!
+//! [`PlaylistStore::append_to_playlist`] is the one way to change a
+//! playlist's history **without** going through the worktree: it builds a
+//! commit straight on top of the playlist's head (pure inserts at the end)
+//! and advances the head, leaving the worktree alone. That is only safe for
+//! a playlist that is *not* checked out -- for the checked-out one, the
+//! worktree's base would silently fall behind its playlist's head, so it is
+//! refused with [`PlaylistError::PlaylistCheckedOut`] (use
+//! `worktree_insert` + `commit` there instead).
+//!
 //! **Out of scope for this module** (left to 1.5/2.0, see `docs/core.md`):
 //! merging between playlists/branches, remotes, and sync. `diff()` reports
 //! differences for display; nothing here reconciles them.
@@ -121,6 +130,11 @@ pub enum PlaylistError {
     /// `create_playlist`/`rename_playlist` would collide with an existing
     /// playlist name.
     DuplicateName,
+    /// `append_to_playlist` targeted the playlist that is checked out in the
+    /// worktree. Appending behind the worktree's back would leave its base
+    /// commit stale relative to the playlist's head; use `worktree_insert`
+    /// followed by `commit` instead (see the module doc).
+    PlaylistCheckedOut,
 }
 
 impl fmt::Display for PlaylistError {
@@ -144,6 +158,10 @@ impl fmt::Display for PlaylistError {
             PlaylistError::UnknownCommit => write!(f, "no such commit"),
             PlaylistError::UnknownRecording => write!(f, "no such recording in the library"),
             PlaylistError::DuplicateName => write!(f, "a playlist with that name already exists"),
+            PlaylistError::PlaylistCheckedOut => write!(
+                f,
+                "playlist is checked out in the worktree; use worktree_insert and commit instead"
+            ),
         }
     }
 }
@@ -218,6 +236,15 @@ pub enum PlaylistSource {
     /// Point the new playlist directly at an existing commit, sharing its
     /// history -- no commit is copied, the same as `git branch new old`.
     Commit(String),
+    /// Start a playlist with no items. Since every playlist needs a head
+    /// commit, this mints a fresh empty **root** commit (no parent, no
+    /// operations, no items) for it -- the same thing
+    /// `PlaylistSource::Worktree` does from a never-committed empty
+    /// worktree, like `git commit --allow-empty` as a repository's first
+    /// commit. Each empty playlist gets its own root (they're unrelated
+    /// histories, not branches of each other). The worktree is not touched
+    /// and the new playlist is not checked out.
+    Empty,
 }
 
 /// A point in playlist history to diff or load, used by
@@ -279,6 +306,24 @@ pub trait PlaylistStore {
     fn create_playlist(&self, name: &str, from: PlaylistSource) -> Result<PlaylistRow>;
     fn rename_playlist(&self, id: &str, name: &str) -> Result<()>;
     fn delete_playlist(&self, id: &str) -> Result<()>;
+    /// Appends `recording_ids` (in the given order) to the end of
+    /// `playlist_id` as one new commit parented on its current head, and
+    /// advances the head to it -- without touching the worktree. The
+    /// commit's operations are plain inserts, the first anchored after the
+    /// head's last item (or at the start, if the playlist is empty) and each
+    /// following one after the previous. Its message is the generated
+    /// `"+N -0"`.
+    ///
+    /// Errors (all leave everything unchanged): [`PlaylistError::UnknownPlaylist`],
+    /// [`PlaylistError::PlaylistCheckedOut`] if `playlist_id` is the
+    /// worktree's checked-out playlist (see the module doc),
+    /// [`PlaylistError::NoChanges`] if `recording_ids` is empty, and
+    /// [`PlaylistError::UnknownRecording`] if any id is not in the library.
+    fn append_to_playlist(
+        &self,
+        playlist_id: &str,
+        recording_ids: Vec<String>,
+    ) -> Result<CommitRow>;
     /// Loads `playlist_id`'s head commit into the worktree. Errors with
     /// [`PlaylistError::DirtyWorktree`] if the worktree has pending changes
     /// and `force` is false; `force` discards them.
@@ -646,6 +691,7 @@ impl PlaylistStore for SqlitePlaylistStore {
                     .optional()?;
                 exists.ok_or(PlaylistError::UnknownCommit)?
             }
+            PlaylistSource::Empty => create_commit_row(&tx, None, None, &[], &[], now)?.id,
         };
 
         let playlist_id = ulid::new_ulid();
@@ -705,6 +751,54 @@ impl PlaylistStore for SqlitePlaylistStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    fn append_to_playlist(
+        &self,
+        playlist_id: &str,
+        recording_ids: Vec<String>,
+    ) -> Result<CommitRow> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let now = now_unix_ms();
+
+        let head_commit_id: Option<String> = tx
+            .query_row(
+                "SELECT head_commit_id FROM playlist WHERE id = ?1",
+                [playlist_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let head_commit_id = head_commit_id.ok_or(PlaylistError::UnknownPlaylist)?;
+
+        let checked_out: Option<String> = tx.query_row(
+            "SELECT checked_out_playlist_id FROM worktree WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        if checked_out.as_deref() == Some(playlist_id) {
+            return Err(PlaylistError::PlaylistCheckedOut);
+        }
+
+        if recording_ids.is_empty() {
+            return Err(PlaylistError::NoChanges);
+        }
+
+        // Pure appends are already net (nothing to cancel out), so the ops
+        // insert_recordings produces are exactly what gets persisted -- the
+        // same chain compute_net_ops would derive from head vs. result.
+        let mut items = load_commit_items(&tx, &head_commit_id)?;
+        let last_item_id = items.last().map(|item| item.item_id.clone());
+        let ops = insert_recordings(&tx, &mut items, last_item_id, &recording_ids)?;
+
+        let commit_row = create_commit_row(&tx, Some(&head_commit_id), None, &ops, &items, now)?;
+        tx.execute(
+            "UPDATE playlist SET head_commit_id = ?1, updated_at = ?2 WHERE id = ?3",
+            (&commit_row.id, now, playlist_id),
+        )?;
+
+        tx.commit()?;
+        Ok(commit_row)
     }
 
     fn checkout(&self, playlist_id: &str, force: bool) -> Result<()> {
@@ -1109,7 +1203,8 @@ fn remove_op(item_id: &str) -> PendingOp {
 
 /// Creates a new commit row (and its `playlist_operation`/
 /// `playlist_commit_item` rows) from already-decided `ops`/`items`; shared
-/// by `commit()` and `create_playlist(from: PlaylistSource::Worktree)`.
+/// by `commit()`, `create_playlist` (`Worktree`/`Empty`) and
+/// `append_to_playlist`.
 /// Does not touch `worktree`/`playlist` -- callers update those pointers
 /// themselves, since the two call sites differ (see their doc comments).
 fn create_commit_row(

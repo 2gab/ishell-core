@@ -68,6 +68,110 @@ fn item_id_of(items: &[ItemRow], title: &str) -> String {
         .clone()
 }
 
+/// Reads `commit_id`'s `playlist_operation` rows (the source of truth), in
+/// `seq` order.
+fn commit_ops(conn: &Connection, commit_id: &str) -> Vec<PendingOp> {
+    let mut statement = conn
+        .prepare(
+            "SELECT kind, item_id, after_item_id, recording_id, title, artist, album, duration_ms
+             FROM playlist_operation WHERE commit_id = ?1 ORDER BY seq",
+        )
+        .unwrap();
+    statement
+        .query_map([commit_id], |row| {
+            Ok(PendingOp {
+                kind: OpKind::from_db_str(&row.get::<_, String>(0)?),
+                item_id: row.get(1)?,
+                after_item_id: row.get(2)?,
+                recording_id: row.get(3)?,
+                title: row.get(4)?,
+                artist: row.get(5)?,
+                album: row.get(6)?,
+                duration_ms: row.get(7)?,
+            })
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// Replays `commit_id`'s own operations on top of `start` (its parent's
+/// list) -- for checking a commit's ops against its materialized cache.
+fn replay_commit(conn: &Connection, commit_id: &str, start: Vec<ItemRow>) -> Vec<ItemRow> {
+    let mut replayed = start;
+    for op in &commit_ops(conn, commit_id) {
+        match op.kind {
+            OpKind::Insert => {
+                let idx = match &op.after_item_id {
+                    None => 0,
+                    Some(anchor) => position_of(&replayed, anchor).unwrap() + 1,
+                };
+                replayed.insert(
+                    idx,
+                    ItemRow {
+                        item_id: op.item_id.clone(),
+                        available: op.recording_id.is_some(),
+                        recording_id: op.recording_id.clone(),
+                        title: op.title.clone().unwrap(),
+                        artist: op.artist.clone(),
+                        album: op.album.clone(),
+                        duration_ms: op.duration_ms,
+                    },
+                );
+            }
+            OpKind::Remove => {
+                let idx = position_of(&replayed, &op.item_id).unwrap();
+                replayed.remove(idx);
+            }
+            OpKind::Move => {
+                let src = position_of(&replayed, &op.item_id).unwrap();
+                let item = replayed.remove(src);
+                let idx = match &op.after_item_id {
+                    None => 0,
+                    Some(anchor) => position_of(&replayed, anchor).unwrap() + 1,
+                };
+                replayed.insert(idx, item);
+            }
+        }
+    }
+    replayed
+}
+
+/// Every row of every playlist/worktree table, rendered as text -- compared
+/// before and after a failing call to assert it changed nothing at all.
+fn db_snapshot(lib: &Library) -> Vec<String> {
+    const TABLES: &[&str] = &[
+        "playlist",
+        "playlist_commit",
+        "playlist_operation",
+        "playlist_commit_item",
+        "worktree",
+        "worktree_item",
+        "worktree_pending_op",
+    ];
+    let conn = lib.shared_connection();
+    let guard = conn.lock().unwrap();
+    let mut out = Vec::new();
+    for table in TABLES {
+        let mut statement = guard
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .unwrap();
+        let columns = statement.column_count();
+        let rows: Vec<String> = statement
+            .query_map([], |row| {
+                let values: Vec<String> = (0..columns)
+                    .map(|i| format!("{:?}", row.get_ref(i).unwrap()))
+                    .collect();
+                Ok(format!("{table}: {}", values.join(" | ")))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        out.extend(rows);
+    }
+    out
+}
+
 #[test]
 fn full_flow_worktree_to_commit_to_log_to_diff() {
     let (lib, store) = store();
@@ -498,66 +602,7 @@ fn replaying_operations_reproduces_the_cache() {
     let guard = conn.lock().unwrap();
 
     // Replay playlist_operation (the source of truth) in order...
-    let mut statement = guard
-        .prepare(
-            "SELECT kind, item_id, after_item_id, recording_id, title, artist, album, duration_ms
-             FROM playlist_operation WHERE commit_id = ?1 ORDER BY seq",
-        )
-        .unwrap();
-    let ops: Vec<PendingOp> = statement
-        .query_map([&commit.id], |row| {
-            Ok(PendingOp {
-                kind: OpKind::from_db_str(&row.get::<_, String>(0)?),
-                item_id: row.get(1)?,
-                after_item_id: row.get(2)?,
-                recording_id: row.get(3)?,
-                title: row.get(4)?,
-                artist: row.get(5)?,
-                album: row.get(6)?,
-                duration_ms: row.get(7)?,
-            })
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    drop(statement);
-
-    let mut replayed: Vec<ItemRow> = Vec::new();
-    for op in &ops {
-        match op.kind {
-            OpKind::Insert => {
-                let idx = match &op.after_item_id {
-                    None => 0,
-                    Some(anchor) => position_of(&replayed, anchor).unwrap() + 1,
-                };
-                replayed.insert(
-                    idx,
-                    ItemRow {
-                        item_id: op.item_id.clone(),
-                        available: op.recording_id.is_some(),
-                        recording_id: op.recording_id.clone(),
-                        title: op.title.clone().unwrap(),
-                        artist: op.artist.clone(),
-                        album: op.album.clone(),
-                        duration_ms: op.duration_ms,
-                    },
-                );
-            }
-            OpKind::Remove => {
-                let idx = position_of(&replayed, &op.item_id).unwrap();
-                replayed.remove(idx);
-            }
-            OpKind::Move => {
-                let src = position_of(&replayed, &op.item_id).unwrap();
-                let item = replayed.remove(src);
-                let idx = match &op.after_item_id {
-                    None => 0,
-                    Some(anchor) => position_of(&replayed, anchor).unwrap() + 1,
-                };
-                replayed.insert(idx, item);
-            }
-        }
-    }
+    let replayed = replay_commit(&guard, &commit.id, Vec::new());
 
     // ...and compare against the materialized cache.
     let cached = load_commit_items(&guard, &commit.id).unwrap();
@@ -845,4 +890,257 @@ fn migration_0002_applies_cleanly_over_an_0001_database_with_existing_data() {
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(db_path.with_extension("sqlite3-wal"));
     let _ = std::fs::remove_file(db_path.with_extension("sqlite3-shm"));
+}
+
+const FIVE_SONGS: &[(&str, &str, &str, i64)] = &[
+    ("A", "Artist", "Album", 100_000),
+    ("B", "Artist", "Album", 100_000),
+    ("C", "Artist", "Album", 100_000),
+    ("D", "Artist", "Album", 100_000),
+    ("E", "Artist", "Album", 100_000),
+];
+
+/// A worktree checked out on playlist `p` = [A, B] (clean), plus playlist
+/// `q` pointing at the same head but **not** checked out -- the usual
+/// "append to some other playlist while listening to this one" setup.
+fn checked_out_p_and_inactive_q() -> (
+    Library,
+    SqlitePlaylistStore,
+    Vec<String>,
+    PlaylistRow,
+    PlaylistRow,
+) {
+    let (lib, store) = store();
+    let ids = seed_library(&lib, FIVE_SONGS);
+    store
+        .worktree_replace(vec![ids[0].clone(), ids[1].clone()])
+        .unwrap();
+    let p = store
+        .create_playlist("p", PlaylistSource::Worktree)
+        .unwrap();
+    let p_head = store.log(&p.id).unwrap()[0].id.clone();
+    let q = store
+        .create_playlist("q", PlaylistSource::Commit(p_head))
+        .unwrap();
+    (lib, store, ids, p, q)
+}
+
+fn head_items(lib: &Library, store: &SqlitePlaylistStore, playlist_id: &str) -> Vec<ItemRow> {
+    let head = store.log(playlist_id).unwrap()[0].id.clone();
+    let conn = lib.shared_connection();
+    let guard = conn.lock().unwrap();
+    load_commit_items(&guard, &head).unwrap()
+}
+
+#[test]
+fn create_empty_playlist_has_no_items_and_leaves_worktree_alone() {
+    let (lib, store) = store();
+    let ids = seed_library(&lib, FIVE_SONGS);
+    // A dirty, detached worktree: exactly the state create_playlist(from:
+    // Worktree) would consume -- Empty must not.
+    store
+        .worktree_replace(vec![ids[0].clone(), ids[1].clone()])
+        .unwrap();
+    let worktree_before = store.worktree().unwrap();
+    assert!(worktree_before.dirty);
+    let snapshot_before: Vec<String> = db_snapshot(&lib)
+        .into_iter()
+        .filter(|row| row.starts_with("worktree"))
+        .collect();
+
+    let empty = store
+        .create_playlist("empty", PlaylistSource::Empty)
+        .unwrap();
+    assert_eq!(empty.name, "empty");
+    assert_eq!(empty.track_count, 0);
+
+    assert_eq!(store.worktree().unwrap(), worktree_before);
+    let snapshot_after: Vec<String> = db_snapshot(&lib)
+        .into_iter()
+        .filter(|row| row.starts_with("worktree"))
+        .collect();
+    assert_eq!(snapshot_after, snapshot_before);
+
+    let playlists = store.playlists().unwrap();
+    assert_eq!(playlists, vec![empty.clone()]);
+    assert!(head_items(&lib, &store, &empty.id).is_empty());
+
+    // Its head is a fresh empty root commit: no parent, no operations.
+    let log = store.log(&empty.id).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!((log[0].added, log[0].removed), (0, 0));
+    assert_eq!(log[0].short, empty.head_short);
+    let conn = lib.shared_connection();
+    let guard = conn.lock().unwrap();
+    assert!(commit_ops(&guard, &log[0].id).is_empty());
+}
+
+#[test]
+fn each_empty_playlist_gets_its_own_root_commit() {
+    let (_lib, store) = store();
+    let a = store.create_playlist("a", PlaylistSource::Empty).unwrap();
+    let b = store.create_playlist("b", PlaylistSource::Empty).unwrap();
+    assert_ne!(
+        store.log(&a.id).unwrap()[0].id,
+        store.log(&b.id).unwrap()[0].id
+    );
+}
+
+#[test]
+fn create_playlist_with_a_duplicate_name_errors_without_side_effects() {
+    let (lib, store) = store();
+    let ids = seed_library(&lib, FIVE_SONGS);
+    store.create_playlist("a", PlaylistSource::Empty).unwrap();
+    // Dirty worktree, so a Worktree-sourced create would otherwise commit
+    // and attach.
+    store.worktree_replace(vec![ids[0].clone()]).unwrap();
+    let before = db_snapshot(&lib);
+
+    for source in [PlaylistSource::Empty, PlaylistSource::Worktree] {
+        assert!(matches!(
+            store.create_playlist("a", source),
+            Err(PlaylistError::DuplicateName)
+        ));
+        assert_eq!(db_snapshot(&lib), before);
+    }
+}
+
+#[test]
+fn append_to_inactive_playlist_advances_its_head_only() {
+    let (lib, store, ids, p, q) = checked_out_p_and_inactive_q();
+    let worktree_before = store.worktree().unwrap();
+    let q_log_before = store.log(&q.id).unwrap();
+    let parent_items = head_items(&lib, &store, &q.id);
+    let b_item_id = item_id_of(&parent_items, "B");
+
+    // Deliberately not in library order: the given order must be kept.
+    let commit = store
+        .append_to_playlist(&q.id, vec![ids[4].clone(), ids[2].clone()])
+        .unwrap();
+    assert_eq!((commit.added, commit.removed), (2, 0));
+    assert_eq!(commit.message, "+2 -0");
+
+    // Head advanced by exactly one commit, parented on the old head.
+    let q_log = store.log(&q.id).unwrap();
+    assert_eq!(q_log.len(), q_log_before.len() + 1);
+    assert_eq!(q_log[0], commit);
+    assert_eq!(q_log[1..], q_log_before[..]);
+
+    let items = head_items(&lib, &store, &q.id);
+    assert_eq!(titles(&items), vec!["A", "B", "E", "C"]);
+    let q_row = store
+        .playlists()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == q.id)
+        .unwrap();
+    assert_eq!(q_row.track_count, 4);
+    assert_eq!(q_row.head_short, commit.short);
+
+    // Net ops: two inserts chained off the previous last item.
+    {
+        let conn = lib.shared_connection();
+        let guard = conn.lock().unwrap();
+        let ops = commit_ops(&guard, &commit.id);
+        assert_eq!(ops.len(), 2);
+        assert!(ops.iter().all(|op| op.kind == OpKind::Insert));
+        assert_eq!(ops[0].after_item_id.as_deref(), Some(b_item_id.as_str()));
+        assert_eq!(ops[0].recording_id.as_deref(), Some(ids[4].as_str()));
+        assert_eq!(
+            ops[1].after_item_id.as_deref(),
+            Some(ops[0].item_id.as_str())
+        );
+        assert_eq!(ops[1].recording_id.as_deref(), Some(ids[2].as_str()));
+        assert_eq!(replay_commit(&guard, &commit.id, parent_items), items);
+    }
+
+    // Worktree and the checked-out playlist (which shared q's old head)
+    // are untouched.
+    assert_eq!(store.worktree().unwrap(), worktree_before);
+    assert_eq!(titles(&head_items(&lib, &store, &p.id)), vec!["A", "B"]);
+}
+
+#[test]
+fn append_to_an_empty_playlist_anchors_at_the_start() {
+    let (lib, store) = store();
+    let ids = seed_library(&lib, FIVE_SONGS);
+    let empty = store
+        .create_playlist("empty", PlaylistSource::Empty)
+        .unwrap();
+    let worktree_before = store.worktree().unwrap();
+
+    let commit = store
+        .append_to_playlist(&empty.id, vec![ids[1].clone(), ids[0].clone()])
+        .unwrap();
+
+    let items = head_items(&lib, &store, &empty.id);
+    assert_eq!(titles(&items), vec!["B", "A"]);
+    assert_eq!(store.log(&empty.id).unwrap().len(), 2);
+    let conn = lib.shared_connection();
+    let guard = conn.lock().unwrap();
+    let ops = commit_ops(&guard, &commit.id);
+    assert_eq!(ops[0].after_item_id, None);
+    assert_eq!(replay_commit(&guard, &commit.id, Vec::new()), items);
+    drop(guard);
+    assert_eq!(store.worktree().unwrap(), worktree_before);
+}
+
+#[test]
+fn append_to_the_checked_out_playlist_errors_without_side_effects() {
+    let (lib, store, ids, p, _q) = checked_out_p_and_inactive_q();
+    let before = db_snapshot(&lib);
+    assert!(matches!(
+        store.append_to_playlist(&p.id, vec![ids[2].clone()]),
+        Err(PlaylistError::PlaylistCheckedOut)
+    ));
+    assert_eq!(db_snapshot(&lib), before);
+}
+
+#[test]
+fn append_with_an_unknown_recording_rolls_everything_back() {
+    let (lib, store, ids, _p, q) = checked_out_p_and_inactive_q();
+    let before = db_snapshot(&lib);
+    // The valid first id gets as far as being snapshotted before the
+    // unknown one fails -- nothing of it may survive.
+    assert!(matches!(
+        store.append_to_playlist(&q.id, vec![ids[2].clone(), "no-such-recording".to_string()]),
+        Err(PlaylistError::UnknownRecording)
+    ));
+    assert_eq!(db_snapshot(&lib), before);
+}
+
+#[test]
+fn append_with_no_recordings_or_unknown_playlist_errors_without_side_effects() {
+    let (lib, store, ids, _p, q) = checked_out_p_and_inactive_q();
+    let before = db_snapshot(&lib);
+    assert!(matches!(
+        store.append_to_playlist(&q.id, Vec::new()),
+        Err(PlaylistError::NoChanges)
+    ));
+    assert!(matches!(
+        store.append_to_playlist("no-such-playlist", vec![ids[0].clone()]),
+        Err(PlaylistError::UnknownPlaylist)
+    ));
+    assert_eq!(db_snapshot(&lib), before);
+}
+
+#[test]
+fn checkout_after_append_shows_the_new_items() {
+    let (_lib, store, ids, _p, q) = checked_out_p_and_inactive_q();
+    store
+        .append_to_playlist(&q.id, vec![ids[3].clone()])
+        .unwrap();
+
+    store.checkout(&q.id, false).unwrap();
+    let worktree = store.worktree().unwrap();
+    assert_eq!(titles(&worktree.items), vec!["A", "B", "D"]);
+    assert!(!worktree.dirty);
+    assert_eq!(worktree.checked_out.unwrap().id, q.id);
+
+    // And it's now the checked-out one: further appends must go through
+    // the worktree.
+    assert!(matches!(
+        store.append_to_playlist(&q.id, vec![ids[4].clone()]),
+        Err(PlaylistError::PlaylistCheckedOut)
+    ));
 }
