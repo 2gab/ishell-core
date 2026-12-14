@@ -33,6 +33,20 @@
 //!   play at all, however much skipped time they have.
 //! - [`ListeningHistory::recent_plays`] lists every raw event, each marked
 //!   with whether it [`PlayRow::counted`].
+//! - [`ListeningHistory::new_recordings`] and
+//!   [`ListeningHistory::listening_streak`] only ever look at counted plays:
+//!   a skip neither makes a recording "heard" nor keeps a streak alive.
+//!
+//! **One "local day" everywhere.** Every query that buckets by local time
+//! ([`ListeningHistory::plays_by_day`], [`ListeningHistory::plays_by_hour`],
+//! [`ListeningHistory::listening_streak`]) takes the caller's *fixed* UTC
+//! offset in minutes (e.g. -180 for UTC-3), shifts `started_at` by it and
+//! buckets the result -- the same expression (`local_day_sql`) for the
+//! day, so the heatmap, the by-hour chart and the streak always agree on
+//! which day a play belongs to. A play belongs wholly to the day and hour
+//! it **started** in, never split across a boundary. No time-zone database:
+//! the caller passes today's offset, and a range spanning a DST change puts
+//! the plays on the other side of it up to an hour off.
 //!
 //! **History survives the library changing under it.** A play references
 //! its recording with `ON DELETE SET NULL` (see
@@ -277,6 +291,28 @@ pub struct RecordingStats {
     pub last_played_at: Option<i64>,
 }
 
+/// Totals for one range, for the stats header: [`ListeningHistory::summary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListeningSummary {
+    /// Plays in range that pass [`counts_as_play`] -- equal to
+    /// [`ListeningHistory::play_count`].
+    pub play_count: u32,
+    /// Every play's `played_ms` in range, skips included -- equal to
+    /// [`ListeningHistory::listening_time_ms`].
+    pub listening_ms: i64,
+}
+
+/// Consecutive local days with at least one counted play, for
+/// [`ListeningHistory::listening_streak`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListeningStreak {
+    /// The run ending today -- or ending yesterday, if today has no counted
+    /// play yet. 0 when neither today nor yesterday has one.
+    pub current: u32,
+    /// The longest run in the whole history (always `>= current`).
+    pub best: u32,
+}
+
 /// Tracks shorter than this never count as a play (jingles, interludes,
 /// silence tracks).
 pub const MIN_TRACK_MS: i64 = 30_000;
@@ -384,6 +420,18 @@ fn offset_ms(utc_offset_minutes: i32) -> Result<i64> {
         return Err(HistoryError::InvalidUtcOffset);
     }
     Ok(utc_offset_minutes as i64 * MS_PER_MINUTE)
+}
+
+/// The local day number (days since 1970-01-01 in the caller's offset) of
+/// a `play` row's `started_at`, with the offset in ms bound as
+/// `offset_param` (e.g. `?3`). **The** definition of "which day a play is
+/// on": [`ListeningHistory::plays_by_day`] and
+/// [`ListeningHistory::listening_streak`] both use it, so they can never
+/// disagree. (`started_at` is never negative and the offset is at most
+/// -12 h, so this only truncates toward zero instead of flooring for plays
+/// in the first 12 hours of 1970.)
+fn local_day_sql(offset_param: &str) -> String {
+    format!("((started_at + {offset_param}) / {MS_PER_DAY})")
 }
 
 /// The listening history, stored in the [`crate::library::Library`]'s
@@ -563,7 +611,8 @@ impl ListeningHistory {
     }
 
     /// Plays per local calendar day, for a heatmap: `started_at` shifted by
-    /// `utc_offset_minutes` (e.g. -180 for UTC-3) before taking the date.
+    /// `utc_offset_minutes` (e.g. -180 for UTC-3) before taking the date; a
+    /// play is on the day it started, even if it ran past midnight.
     /// `play_count` follows [`counts_as_play`], `listening_ms` is raw, so
     /// the days add up to [`Self::listening_time_ms`]. Every day with at
     /// least one event is returned -- including a day of only skips
@@ -581,13 +630,14 @@ impl ListeningHistory {
             "{}
              SELECT date(local_day * 86400, 'unixepoch') AS day, play_count, listening_ms
              FROM (
-                SELECT (started_at + ?3) / {MS_PER_DAY} AS local_day,
+                SELECT {local_day} AS local_day,
                        SUM(counts) AS play_count, SUM(played_ms) AS listening_ms
                 FROM in_range
                 GROUP BY local_day
              )
              ORDER BY local_day",
-            in_range_cte()
+            in_range_cte(),
+            local_day = local_day_sql("?3"),
         ))?;
         let rows = statement
             .query_map((range.from_ms, range.to_ms, offset), |row| {
@@ -604,7 +654,10 @@ impl ListeningHistory {
     /// Plays per local hour of day, always all 24 hours (0..=23, in order,
     /// zeros included), local per `utc_offset_minutes` and with the same
     /// counted `play_count` / raw `listening_ms` split as
-    /// [`Self::plays_by_day`].
+    /// [`Self::plays_by_day`]. A play belongs wholly to the hour it
+    /// **started** in: a 40-minute play started at 21:50 adds all its
+    /// `played_ms` to hour 21, none to 22 -- so the hours add up exactly to
+    /// [`Self::summary`] and to the days of [`Self::plays_by_day`].
     pub fn plays_by_hour(
         &self,
         range: TimeRange,
@@ -644,6 +697,89 @@ impl ListeningHistory {
             bucket.listening_ms += listening_ms;
         }
         Ok(hours)
+    }
+
+    /// Counted plays and raw listening time in `range`, in one query --
+    /// [`Self::play_count`] and [`Self::listening_time_ms`] together.
+    pub fn summary(&self, range: TimeRange) -> Result<ListeningSummary> {
+        let range = range.validate()?;
+        let conn = self.conn.lock().unwrap();
+        let summary = conn.query_row(
+            &format!(
+                "{} SELECT COALESCE(SUM(counts), 0), COALESCE(SUM(played_ms), 0) FROM in_range",
+                in_range_cte()
+            ),
+            (range.from_ms, range.to_ms),
+            |row| {
+                Ok(ListeningSummary {
+                    play_count: row.get(0)?,
+                    listening_ms: row.get(1)?,
+                })
+            },
+        )?;
+        Ok(summary)
+    }
+
+    /// How many recordings had their **first counted play of all time** in
+    /// `range` -- "new" in the stats header. Skips don't make a recording
+    /// heard: one first skipped before `range` and first really played in
+    /// it is new. Plays whose recording left the library (`recording_id`
+    /// NULL) are ignored; when the recording comes back and
+    /// [`relink_orphaned_plays`] re-attaches them, their old plays count
+    /// again as its history, so a rescanned recording is not "new".
+    pub fn new_recordings(&self, range: TimeRange) -> Result<u32> {
+        let range = range.validate()?;
+        let conn = self.conn.lock().unwrap();
+        let rule = counts_as_play_sql("p");
+        // Walks idx_play_recording_started_at (covering) in recording order:
+        // one MIN per recording, no sort, no table lookups.
+        let count = conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM (
+                    SELECT MIN(p.started_at) AS first_played FROM play p
+                    WHERE p.recording_id IS NOT NULL AND {rule}
+                    GROUP BY p.recording_id
+                 )
+                 WHERE first_played >= ?1 AND first_played < ?2"
+            ),
+            (range.from_ms, range.to_ms),
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
+    /// The current and best listening streaks as of `now_ms` (Unix ms UTC):
+    /// runs of consecutive local days (same day boundary as
+    /// [`Self::plays_by_day`], per `utc_offset_minutes`) with at least one
+    /// counted play. A day of only skips is a day without a play: it breaks
+    /// the streak.
+    ///
+    /// `current` is the run ending **today**, or, if today has no counted
+    /// play yet, the run ending **yesterday**: the streak only breaks once a
+    /// whole local day has passed without a play, not at midnight. Plays
+    /// after today (a clock that went backwards) count toward `best` but
+    /// not `current`.
+    pub fn listening_streak(
+        &self,
+        now_ms: i64,
+        utc_offset_minutes: i32,
+    ) -> Result<ListeningStreak> {
+        let offset = offset_ms(utc_offset_minutes)?;
+        let conn = self.conn.lock().unwrap();
+        let rule = counts_as_play_sql("p");
+        // Distinct days only (a few hundred rows), oldest first; the runs
+        // are counted here rather than in SQL.
+        let mut statement = conn.prepare(&format!(
+            "SELECT DISTINCT {local_day} AS local_day FROM play p
+             WHERE {rule}
+             ORDER BY local_day",
+            local_day = local_day_sql("?1"),
+        ))?;
+        let days = statement
+            .query_map([offset], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let today = (now_ms + offset).div_euclid(MS_PER_DAY);
+        Ok(streaks(&days, today))
     }
 
     /// The `limit` most recent playback events, newest first -- **all** of
@@ -713,6 +849,28 @@ impl ListeningHistory {
         tx.commit()?;
         Ok(deleted)
     }
+}
+
+/// Streaks over `days` (distinct local day numbers, ascending) as of the
+/// local day `today`; see [`ListeningHistory::listening_streak`].
+fn streaks(days: &[i64], today: i64) -> ListeningStreak {
+    let mut best = 0u32;
+    let mut current = 0u32;
+    let mut run = 0u32;
+    let mut previous: Option<i64> = None;
+    for &day in days {
+        run = if previous == Some(day - 1) {
+            run + 1
+        } else {
+            1
+        };
+        previous = Some(day);
+        best = best.max(run);
+        if day == today || day == today - 1 {
+            current = run;
+        }
+    }
+    ListeningStreak { current, best }
 }
 
 fn validate_play(play: &PlayRecord) -> Result<()> {
