@@ -243,7 +243,7 @@ fn counting_rule_sql_agrees_with_rust() {
 }
 
 #[test]
-fn every_query_applies_the_counting_rule() {
+fn every_count_applies_the_rule_and_every_time_is_raw() {
     let (_, history, one, _, _) = setup();
     // One counted play and three that aren't: under half, under 30 s
     // track, and a full play of a 29.999 s track.
@@ -257,25 +257,28 @@ fn every_query_applies_the_counting_rule() {
     history
         .record_play(play(&one, MAR_11 + 3 * HOUR, 29_999, 29_999))
         .unwrap();
+    // Time is raw everywhere: all four events' played_ms.
+    let raw = 4 * MIN + MIN + 10_000 + 29_999;
 
     let all = TimeRange::ALL;
     assert_eq!(history.play_count(all).unwrap(), 1);
-    // Time is raw: all four events' played_ms, not just the counted one.
-    assert_eq!(
-        history.listening_time_ms(all).unwrap(),
-        4 * MIN + MIN + 10_000 + 29_999
-    );
-    assert_eq!(history.top_recordings(all, 10).unwrap()[0].play_count, 1);
-    assert_eq!(history.top_artists(all, 10).unwrap()[0].play_count, 1);
-    assert_eq!(history.top_albums(all, 10).unwrap()[0].play_count, 1);
-    assert_eq!(history.plays_by_day(all, 0).unwrap()[0].play_count, 1);
-    let hours: u32 = history
-        .plays_by_hour(all, 0)
-        .unwrap()
-        .iter()
-        .map(|hour| hour.play_count)
-        .sum();
-    assert_eq!(hours, 1);
+    assert_eq!(history.listening_time_ms(all).unwrap(), raw);
+
+    let top = &history.top_recordings(all, 10).unwrap()[0];
+    assert_eq!((top.play_count, top.listening_ms), (1, raw));
+    let artist = &history.top_artists(all, 10).unwrap()[0];
+    assert_eq!((artist.play_count, artist.listening_ms), (1, raw));
+    let album = &history.top_albums(all, 10).unwrap()[0];
+    assert_eq!((album.play_count, album.listening_ms), (1, raw));
+    let day = &history.plays_by_day(all, 0).unwrap()[0];
+    assert_eq!((day.play_count, day.listening_ms), (1, raw));
+    let hours = history.plays_by_hour(all, 0).unwrap();
+    assert_eq!(hours.iter().map(|h| h.play_count).sum::<u32>(), 1);
+    assert_eq!(hours.iter().map(|h| h.listening_ms).sum::<i64>(), raw);
+    // Per hour: the counted play at 00:00, a skip at 01:00.
+    assert_eq!((hours[0].play_count, hours[0].listening_ms), (1, 4 * MIN));
+    assert_eq!((hours[1].play_count, hours[1].listening_ms), (0, MIN));
+
     // recent_plays lists every raw event, flagging which one counted.
     let counted: Vec<bool> = history
         .recent_plays(10)
@@ -284,10 +287,12 @@ fn every_query_applies_the_counting_rule() {
         .map(|row| row.counted)
         .collect();
     assert_eq!(counted, vec![false, false, false, true]);
-    assert_eq!(history.recording_stats(&one).unwrap().play_count, 1);
     assert_eq!(
-        history.recording_stats(&one).unwrap().last_played_at,
-        Some(MAR_11)
+        history.recording_stats(&one).unwrap(),
+        RecordingStats {
+            play_count: 1,
+            last_played_at: Some(MAR_11),
+        }
     );
 }
 
@@ -340,36 +345,113 @@ fn play_count_and_listening_time_use_half_open_ranges() {
 }
 
 #[test]
-fn listening_time_is_raw_while_counts_follow_the_rule() {
+fn time_is_raw_everywhere_while_counts_and_rankings_follow_the_rule() {
     let (_, history, one, two, three) = setup();
     seed_known(&history, &one, &two, &three);
-    // Two skips on day 0 that don't count: 20 s and 1 min of 4-min tracks.
+    // Day 0: two skips that don't count -- 20 s of One, 1 min of Two.
     history
         .record_play(play(&one, MAR_11 + 10 * HOUR, 20_000, 4 * MIN))
         .unwrap();
     history
         .record_play(play(&two, MAR_11 + 11 * HOUR, MIN, 4 * MIN))
         .unwrap();
+    // Day 2: a counted One, and a skip of Three (Artist B, album Beta).
+    history.record_play(full(&one, MAR_11 + 2 * DAY)).unwrap();
+    history
+        .record_play(play(&three, MAR_11 + 2 * DAY + HOUR, 30_000, 4 * MIN))
+        .unwrap();
+    // Day 3: nothing but a skip.
+    history
+        .record_play(play(&two, MAR_11 + 3 * DAY, 15_000, 4 * MIN))
+        .unwrap();
 
+    // Day 0: counts ignore the skips, times include them, and the ranking
+    // still goes by counted plays (Two has 5 min heard but 1 play, so it
+    // stays below Three's 2 plays / 8 min).
     let day0 = range(MAR_11, MAR_11 + DAY);
-    // Counts ignore the skips...
     assert_eq!(history.play_count(day0).unwrap(), 6);
-    let by_day = history.plays_by_day(day0, 0).unwrap();
-    assert_eq!(by_day[0].play_count, 6);
-    assert_eq!(by_day[0].listening_ms, 24 * MIN);
-    let counted_time: i64 = history
-        .top_recordings(day0, 10)
-        .unwrap()
-        .iter()
-        .map(|row| row.listening_ms)
-        .sum();
-    assert_eq!(counted_time, 24 * MIN);
-    assert_eq!(history.recording_stats(&one).unwrap().play_count, 3);
-    // ...but the time heard during them is still time heard.
     assert_eq!(
         history.listening_time_ms(day0).unwrap(),
         24 * MIN + 20_000 + MIN
     );
+    let top0 = history.top_recordings(day0, 10).unwrap();
+    let top: Vec<(&str, u32, i64)> = top0
+        .iter()
+        .map(|row| (row.title.as_str(), row.play_count, row.listening_ms))
+        .collect();
+    assert_eq!(
+        top,
+        vec![
+            ("One", 3, 12 * MIN + 20_000),
+            ("Three", 2, 8 * MIN),
+            ("Two", 1, 5 * MIN),
+        ]
+    );
+    assert_eq!(
+        history.top_artists(day0, 10).unwrap(),
+        vec![
+            ArtistPlays {
+                artist: "Artist A".to_string(),
+                play_count: 4,
+                listening_ms: 17 * MIN + 20_000,
+            },
+            ArtistPlays {
+                artist: "Artist B".to_string(),
+                play_count: 2,
+                listening_ms: 8 * MIN,
+            },
+        ]
+    );
+    assert_eq!(
+        history.top_albums(day0, 1).unwrap()[0],
+        AlbumPlays {
+            album: "Alpha".to_string(),
+            artist: "Artist A".to_string(),
+            play_count: 4,
+            listening_ms: 17 * MIN + 20_000,
+        }
+    );
+
+    // Day 2: groups with no counted play (Three / Artist B / Beta) are left
+    // out of every ranking, skipped time and all.
+    let day2 = range(MAR_11 + 2 * DAY, MAR_11 + 3 * DAY);
+    let top2 = history.top_recordings(day2, 10).unwrap();
+    assert_eq!(top2.len(), 1);
+    assert_eq!((top2[0].title.as_str(), top2[0].play_count), ("One", 1));
+    assert_eq!(top2[0].listening_ms, 4 * MIN);
+    assert_eq!(history.top_artists(day2, 10).unwrap().len(), 1);
+    assert_eq!(history.top_albums(day2, 10).unwrap().len(), 1);
+    // Day 3 has no counted play at all: no ranking rows.
+    let day3 = range(MAR_11 + 3 * DAY, MAR_11 + 4 * DAY);
+    assert!(history.top_recordings(day3, 10).unwrap().is_empty());
+    assert!(history.top_artists(day3, 10).unwrap().is_empty());
+    assert!(history.top_albums(day3, 10).unwrap().is_empty());
+
+    // plays_by_day keeps a skip-only day (count 0, time > 0), and its
+    // times add up to listening_time_ms; so do plays_by_hour's.
+    let by_day = history.plays_by_day(TimeRange::ALL, 0).unwrap();
+    assert_eq!(
+        by_day
+            .iter()
+            .map(|d| (d.day.as_str(), d.play_count, d.listening_ms))
+            .collect::<Vec<_>>(),
+        vec![
+            ("2026-03-11", 6, 24 * MIN + 20_000 + MIN),
+            ("2026-03-12", 1, 3 * MIN),
+            ("2026-03-13", 1, 4 * MIN + 30_000),
+            ("2026-03-14", 0, 15_000),
+        ]
+    );
+    let total = history.listening_time_ms(TimeRange::ALL).unwrap();
+    assert_eq!(by_day.iter().map(|d| d.listening_ms).sum::<i64>(), total);
+    let by_hour = history.plays_by_hour(TimeRange::ALL, 0).unwrap();
+    assert_eq!(by_hour.iter().map(|h| h.listening_ms).sum::<i64>(), total);
+    assert_eq!(
+        by_hour.iter().map(|h| h.play_count).sum::<u32>(),
+        history.play_count(TimeRange::ALL).unwrap()
+    );
+
+    assert_eq!(history.recording_stats(&two).unwrap().play_count, 1);
 
     let recent = history.recent_plays(3).unwrap();
     assert_eq!(
@@ -378,9 +460,9 @@ fn listening_time_is_raw_while_counts_follow_the_rule() {
             .map(|row| (row.started_at, row.counted))
             .collect::<Vec<_>>(),
         vec![
-            (MAR_11 + DAY + HOUR, true),
-            (MAR_11 + 11 * HOUR, false),
-            (MAR_11 + 10 * HOUR, false),
+            (MAR_11 + 3 * DAY, false),
+            (MAR_11 + 2 * DAY + HOUR, false),
+            (MAR_11 + 2 * DAY, true),
         ]
     );
 }
@@ -930,6 +1012,12 @@ fn load_100k_plays_stats_queries_under_50ms() {
     });
     timed("top_recordings(year)", &mut || {
         history.top_recordings(year, 50).unwrap();
+    });
+    // A short window: top_* scan the whole per-recording index regardless
+    // of range (see per_recording_cte), so this must stay cheap too.
+    let week = range(MAR_11 - 7 * DAY, MAR_11);
+    timed("top_artists(week)", &mut || {
+        history.top_artists(week, 50).unwrap();
     });
     timed("plays_by_day(all)", &mut || {
         history.plays_by_day(TimeRange::ALL, -180).unwrap();

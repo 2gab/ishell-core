@@ -18,17 +18,19 @@
 //! the rule is therefore a code change, never a data migration, and it
 //! applies retroactively to the whole history.
 //!
-//! **Time is raw; counts follow the rule.** Two kinds of numbers come out
-//! of this module, and they deliberately differ:
-//! - [`ListeningHistory::listening_time_ms`] is the *raw* total: every
-//!   `played_ms` in the range, skips included -- time heard is time heard.
-//! - Everything that *counts plays* -- [`ListeningHistory::play_count`],
-//!   the `top_*` rankings, [`ListeningHistory::plays_by_day`]/
-//!   [`ListeningHistory::plays_by_hour`] and
-//!   [`ListeningHistory::recording_stats`] -- only sees plays that pass the
-//!   rule, and the `listening_ms` those return is the time of *those* plays.
-//!   So `listening_time_ms` is ≥ the sum of their `listening_ms` columns
-//!   (equal only when nothing in the range was a non-counting play).
+//! **Time is always raw; counts follow the rule.** One rule for every
+//! number this module returns:
+//! - every *time* -- [`ListeningHistory::listening_time_ms`] and the
+//!   `listening_ms` of every `top_*`/`plays_by_*` row -- is the sum of
+//!   **all** `played_ms` in it, skips included: time heard is time heard.
+//!   So the `listening_ms` of [`ListeningHistory::plays_by_day`]/
+//!   [`ListeningHistory::plays_by_hour`] always add up to
+//!   `listening_time_ms` for the same range.
+//! - every *count* -- [`ListeningHistory::play_count`], each row's
+//!   `play_count`, [`ListeningHistory::recording_stats`] -- counts only the
+//!   events that pass [`counts_as_play`]. The `top_*` rankings order by that
+//!   count, and leave out groups (recordings/artists/albums) with no counted
+//!   play at all, however much skipped time they have.
 //! - [`ListeningHistory::recent_plays`] lists every raw event, each marked
 //!   with whether it [`PlayRow::counted`].
 //!
@@ -189,7 +191,9 @@ pub struct RecordingPlays {
     pub artist: String,
     pub album: Option<String>,
     pub play_count: u32,
-    /// Time heard across the *counted* plays only (see the module doc).
+    /// Time heard in this group: every play's `played_ms`, counted or not
+    /// (see the module doc). `play_count` only counts the plays that pass
+    /// [`counts_as_play`].
     pub listening_ms: i64,
     pub available: bool,
 }
@@ -200,7 +204,9 @@ pub struct ArtistPlays {
     /// artist") -- the same grouping as [`crate::library::Library::artists`].
     pub artist: String,
     pub play_count: u32,
-    /// Time heard across the *counted* plays only (see the module doc).
+    /// Time heard in this group: every play's `played_ms`, counted or not
+    /// (see the module doc). `play_count` only counts the plays that pass
+    /// [`counts_as_play`].
     pub listening_ms: i64,
 }
 
@@ -209,7 +215,9 @@ pub struct AlbumPlays {
     pub album: String,
     pub artist: String,
     pub play_count: u32,
-    /// Time heard across the *counted* plays only (see the module doc).
+    /// Time heard in this group: every play's `played_ms`, counted or not
+    /// (see the module doc). `play_count` only counts the plays that pass
+    /// [`counts_as_play`].
     pub listening_ms: i64,
 }
 
@@ -219,7 +227,9 @@ pub struct DayPlays {
     /// `YYYY-MM-DD` in the caller's UTC offset.
     pub day: String,
     pub play_count: u32,
-    /// Time heard across the *counted* plays only (see the module doc).
+    /// Time heard in this group: every play's `played_ms`, counted or not
+    /// (see the module doc). `play_count` only counts the plays that pass
+    /// [`counts_as_play`].
     pub listening_ms: i64,
 }
 
@@ -228,7 +238,9 @@ pub struct DayPlays {
 pub struct HourPlays {
     pub hour: u32,
     pub play_count: u32,
-    /// Time heard across the *counted* plays only (see the module doc).
+    /// Time heard in this group: every play's `played_ms`, counted or not
+    /// (see the module doc). `play_count` only counts the plays that pass
+    /// [`counts_as_play`].
     pub listening_ms: i64,
 }
 
@@ -290,44 +302,59 @@ pub(crate) fn counts_as_play_sql(alias: &str) -> String {
     )
 }
 
-/// A `counted` CTE: the `play` rows started in `[?1, ?2)` that count (per
-/// [`counts_as_play_sql`]). Every query that counts plays over a range
-/// selects from it (or from [`per_recording_cte`], built on it), so the
-/// range semantics and the counting rule live in exactly one place.
-fn counted_cte() -> String {
+/// An `in_range` CTE: every `play` row started in `[?1, ?2)`, with a
+/// `counts` column (1/0) from [`counts_as_play_sql`]. Every range query
+/// selects from it (directly or through [`per_recording_cte`]), so the range
+/// semantics and the counting rule live in exactly one place: counts are
+/// `SUM(counts)`, times are `SUM(played_ms)` over every row (see the module
+/// doc).
+fn in_range_cte() -> String {
+    format!("WITH in_range AS ({})", in_range_select(""))
+}
+
+/// The body of [`in_range_cte`], optionally pinned to an index (`hint` is
+/// either empty or an `INDEXED BY ...` clause) -- see [`per_recording_cte`].
+fn in_range_select(hint: &str) -> String {
     let rule = counts_as_play_sql("p");
     format!(
-        "WITH counted AS (
-            SELECT p.* FROM play p
-            WHERE p.started_at >= ?1 AND p.started_at < ?2 AND {rule}
-        )"
+        "SELECT p.*, {rule} AS counts FROM play p {hint}
+         WHERE p.started_at >= ?1 AND p.started_at < ?2"
     )
 }
 
-/// [`counted_cte`] plus a `per_recording` CTE: one row per recording
-/// (orphaned plays -- `recording_id` NULL -- grouped by their snapshot's
-/// normalized artist/album/title instead), with its play count and
-/// listening time, and display/grouping fields resolved to the live
-/// recording when it still exists and to the snapshot otherwise.
+/// [`in_range_cte`] plus a `per_recording` CTE: one row per recording with
+/// at least one event in range (orphaned plays -- `recording_id` NULL --
+/// grouped by their snapshot's normalized artist/album/title instead), with
+/// its counted `play_count` and raw `listening_ms`, and display/grouping
+/// fields resolved to the live recording when it still exists and to the
+/// snapshot otherwise. Rows with `play_count = 0` are kept here -- their
+/// time still belongs to their artist/album -- and filtered out by the
+/// `top_*` queries at their own grouping level.
 ///
-/// Aggregating on `play` alone first and only then joining the (at most a
-/// few thousand) groups to `recording` keeps the `top_*` queries well under
-/// 50 ms at 100k plays; joining every play row first is several times
-/// slower (see the load test).
+/// Performance (see the load test): aggregating on `play` alone first and
+/// only then joining the (at most a few thousand) groups to `recording` is
+/// several times faster than joining every play row. The linked branch is
+/// pinned to `idx_play_recording_started_at`: walking that covering index in
+/// `recording_id` order needs no sort for the `GROUP BY`, where the
+/// planner's own pick (the `started_at` index) sorts every row in range --
+/// about 15 ms vs. 40 ms at 100k plays. The price is that a short range
+/// still walks the whole index (filtering on `started_at`), which stays
+/// cheap (O(n), no sort) and is measured too.
 fn per_recording_cte() -> String {
     format!(
         "{},
+        by_recording AS ({}),
         grouped AS (
-            SELECT recording_id, COUNT(*) AS play_count, SUM(played_ms) AS listening_ms,
+            SELECT recording_id, SUM(counts) AS play_count, SUM(played_ms) AS listening_ms,
                    NULL AS title, NULL AS title_sort, NULL AS artist, NULL AS artist_sort,
                    NULL AS album, NULL AS album_sort
-            FROM counted
+            FROM by_recording
             WHERE recording_id IS NOT NULL
             GROUP BY recording_id
             UNION ALL
-            SELECT NULL, COUNT(*), SUM(played_ms), MIN(title), title_sort, MIN(artist),
+            SELECT NULL, SUM(counts), SUM(played_ms), MIN(title), title_sort, MIN(artist),
                    artist_sort, MIN(album), album_sort
-            FROM counted
+            FROM in_range
             WHERE recording_id IS NULL
             GROUP BY artist_sort, album_sort, title_sort
         ),
@@ -343,7 +370,8 @@ fn per_recording_cte() -> String {
                    CASE WHEN r.id IS NULL THEN g.album_sort ELSE r.album_sort END AS album_sort
             FROM grouped g LEFT JOIN recording r ON r.id = g.recording_id
         )",
-        counted_cte()
+        in_range_cte(),
+        in_range_select("INDEXED BY idx_play_recording_started_at")
     )
 }
 
@@ -416,7 +444,10 @@ impl ListeningHistory {
         let range = range.validate()?;
         let conn = self.conn.lock().unwrap();
         let count = conn.query_row(
-            &format!("{} SELECT COUNT(*) FROM counted", counted_cte()),
+            &format!(
+                "{} SELECT COALESCE(SUM(counts), 0) FROM in_range",
+                in_range_cte()
+            ),
             (range.from_ms, range.to_ms),
             |row| row.get(0),
         )?;
@@ -424,9 +455,8 @@ impl ListeningHistory {
     }
 
     /// Total time heard in `range`: the sum of **every** play's `played_ms`,
-    /// counted or not (a 20-second skip still adds 20 seconds) -- the one
-    /// query here that does *not* apply [`counts_as_play`]; see the module
-    /// doc.
+    /// counted or not (a 20-second skip still adds 20 seconds), like every
+    /// time this module returns; see the module doc.
     pub fn listening_time_ms(&self, range: TimeRange) -> Result<i64> {
         let range = range.validate()?;
         let conn = self.conn.lock().unwrap();
@@ -439,9 +469,11 @@ impl ListeningHistory {
         Ok(total)
     }
 
-    /// The most-played recordings in `range`, most plays first (ties: more
-    /// listening time first, then title). Plays of a recording that left
-    /// the library are grouped together by their snapshot.
+    /// The most-played recordings in `range`, most counted plays first
+    /// (ties: more listening time first, then title); recordings with no
+    /// counted play in range are left out. `listening_ms` is raw (see the
+    /// module doc). Plays of a recording that left the library are grouped
+    /// together by their snapshot.
     pub fn top_recordings(&self, range: TimeRange, limit: u32) -> Result<Vec<RecordingPlays>> {
         let range = range.validate()?;
         let conn = self.conn.lock().unwrap();
@@ -449,6 +481,7 @@ impl ListeningHistory {
             "{}
              SELECT recording_id, title, artist, album, play_count, listening_ms, available
              FROM per_recording
+             WHERE play_count > 0
              ORDER BY play_count DESC, listening_ms DESC, title_sort, title
              LIMIT ?3",
             per_recording_cte()
@@ -469,7 +502,8 @@ impl ListeningHistory {
         Ok(rows)
     }
 
-    /// The most-played (effective) artists in `range`.
+    /// The most-played (effective) artists in `range`, by counted plays;
+    /// artists with none are left out. `listening_ms` is raw.
     pub fn top_artists(&self, range: TimeRange, limit: u32) -> Result<Vec<ArtistPlays>> {
         let range = range.validate()?;
         let conn = self.conn.lock().unwrap();
@@ -479,6 +513,7 @@ impl ListeningHistory {
                     SUM(listening_ms) AS listening_ms
              FROM per_recording
              GROUP BY artist_sort
+             HAVING SUM(play_count) > 0
              ORDER BY play_count DESC, listening_ms DESC, artist_sort
              LIMIT ?3",
             per_recording_cte()
@@ -496,8 +531,9 @@ impl ListeningHistory {
     }
 
     /// The most-played albums in `range`, an album being (effective artist,
-    /// album) as in the library's browse tree. Plays of tracks with no
-    /// album tag are left out.
+    /// album) as in the library's browse tree, by counted plays; albums
+    /// with none are left out, and so are plays of tracks with no album
+    /// tag. `listening_ms` is raw.
     pub fn top_albums(&self, range: TimeRange, limit: u32) -> Result<Vec<AlbumPlays>> {
         let range = range.validate()?;
         let conn = self.conn.lock().unwrap();
@@ -508,6 +544,7 @@ impl ListeningHistory {
              FROM per_recording
              WHERE album_sort IS NOT NULL AND album_sort != ''
              GROUP BY artist_sort, album_sort
+             HAVING SUM(play_count) > 0
              ORDER BY play_count DESC, listening_ms DESC, album_sort, artist_sort
              LIMIT ?3",
             per_recording_cte()
@@ -525,10 +562,13 @@ impl ListeningHistory {
         Ok(rows)
     }
 
-    /// Counted plays per local calendar day, for a heatmap: `started_at`
-    /// shifted by `utc_offset_minutes` (e.g. -180 for UTC-3) before taking
-    /// the date. Only days with at least one play are returned, oldest
-    /// first; the caller fills the gaps. The offset is fixed for the whole
+    /// Plays per local calendar day, for a heatmap: `started_at` shifted by
+    /// `utc_offset_minutes` (e.g. -180 for UTC-3) before taking the date.
+    /// `play_count` follows [`counts_as_play`], `listening_ms` is raw, so
+    /// the days add up to [`Self::listening_time_ms`]. Every day with at
+    /// least one event is returned -- including a day of only skips
+    /// (`play_count` 0, `listening_ms` > 0) -- oldest first; the caller
+    /// fills the gaps. The offset is fixed for the whole
     /// range -- a range spanning a DST change puts the plays on the other
     /// side of it up to an hour off.
     pub fn plays_by_day(&self, range: TimeRange, utc_offset_minutes: i32) -> Result<Vec<DayPlays>> {
@@ -541,13 +581,13 @@ impl ListeningHistory {
             "{}
              SELECT date(local_day * 86400, 'unixepoch') AS day, play_count, listening_ms
              FROM (
-                SELECT (started_at + ?3) / {MS_PER_DAY} AS local_day, COUNT(*) AS play_count,
-                       SUM(played_ms) AS listening_ms
-                FROM counted
+                SELECT (started_at + ?3) / {MS_PER_DAY} AS local_day,
+                       SUM(counts) AS play_count, SUM(played_ms) AS listening_ms
+                FROM in_range
                 GROUP BY local_day
              )
              ORDER BY local_day",
-            counted_cte()
+            in_range_cte()
         ))?;
         let rows = statement
             .query_map((range.from_ms, range.to_ms, offset), |row| {
@@ -561,8 +601,9 @@ impl ListeningHistory {
         Ok(rows)
     }
 
-    /// Counted plays per local hour of day, always all 24 hours (0..=23,
-    /// in order, zeros included), local per `utc_offset_minutes` as in
+    /// Plays per local hour of day, always all 24 hours (0..=23, in order,
+    /// zeros included), local per `utc_offset_minutes` and with the same
+    /// counted `play_count` / raw `listening_ms` split as
     /// [`Self::plays_by_day`].
     pub fn plays_by_hour(
         &self,
@@ -574,11 +615,11 @@ impl ListeningHistory {
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare(&format!(
             "{}
-             SELECT ((started_at + ?3) / {MS_PER_HOUR}) % 24 AS hour, COUNT(*) AS play_count,
-                    SUM(played_ms) AS listening_ms
-             FROM counted
+             SELECT ((started_at + ?3) / {MS_PER_HOUR}) % 24 AS hour,
+                    SUM(counts) AS play_count, SUM(played_ms) AS listening_ms
+             FROM in_range
              GROUP BY hour",
-            counted_cte()
+            in_range_cte()
         ))?;
         let mut hours: Vec<HourPlays> = (0..24)
             .map(|hour| HourPlays {
