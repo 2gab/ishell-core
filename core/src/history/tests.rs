@@ -928,8 +928,379 @@ fn migration_0003_applies_cleanly_over_an_0002_database_with_existing_data() {
 
 // --- load -----------------------------------------------------------------------
 
+// --- stats mode: plays_by_hour, summary, new_recordings, streaks -----------
+
+#[test]
+fn plays_by_hour_on_an_empty_history_is_24_zero_hours() {
+    let (_, history, ..) = setup();
+    let hours = history.plays_by_hour(TimeRange::ALL, -180).unwrap();
+    assert_eq!(
+        hours,
+        (0..24)
+            .map(|hour| HourPlays {
+                hour,
+                play_count: 0,
+                listening_ms: 0,
+            })
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_play_crossing_local_midnight_belongs_to_the_hour_and_day_it_started() {
+    let (_, history, one, ..) = setup();
+    // 2026-03-10 23:50 in UTC-3 (= 2026-03-11 02:50 UTC): 4 min heard, but
+    // paused long enough that it ends at 00:20 the next local day.
+    let started_at = MAR_11 + 2 * HOUR + 50 * MIN;
+    history
+        .record_play(PlayRecord {
+            ended_at: started_at + 30 * MIN,
+            ..full(&one, started_at)
+        })
+        .unwrap();
+
+    let hours = history.plays_by_hour(TimeRange::ALL, -180).unwrap();
+    assert_eq!(hours[23].play_count, 1);
+    assert_eq!(hours[23].listening_ms, 4 * MIN);
+    assert_eq!(hours[0].play_count, 0);
+    assert_eq!(hours[0].listening_ms, 0);
+    let days = history.plays_by_day(TimeRange::ALL, -180).unwrap();
+    assert_eq!(days.len(), 1);
+    assert_eq!(days[0].day, "2026-03-10");
+    // The streak sees the same local day: "today" Mar 10 local has a play.
+    let mar_10_noon_local = MAR_11 - 12 * HOUR + 3 * HOUR;
+    assert_eq!(
+        history
+            .listening_streak(mar_10_noon_local, -180)
+            .unwrap()
+            .current,
+        1
+    );
+}
+
+#[test]
+fn plays_by_hour_times_are_raw_and_counts_follow_the_rule() {
+    let (_, history, one, two, _) = setup();
+    history.record_play(full(&one, MAR_11 + 9 * HOUR)).unwrap();
+    // Same hour: a 20 s skip (raw time only) and a 30 s jingle heard whole
+    // (too short to ever count).
+    history
+        .record_play(play(&two, MAR_11 + 9 * HOUR + 10 * MIN, 20_000, 4 * MIN))
+        .unwrap();
+    history
+        .record_play(play(&two, MAR_11 + 9 * HOUR + 20 * MIN, 29_000, 29_000))
+        .unwrap();
+
+    let hour = &history.plays_by_hour(TimeRange::ALL, 0).unwrap()[9];
+    assert_eq!(hour.play_count, 1);
+    assert_eq!(hour.listening_ms, 4 * MIN + 20_000 + 29_000);
+}
+
+#[test]
+fn summary_matches_play_count_and_listening_time() {
+    let (_, history, one, two, three) = setup();
+    assert_eq!(
+        history.summary(TimeRange::ALL).unwrap(),
+        ListeningSummary {
+            play_count: 0,
+            listening_ms: 0,
+        }
+    );
+    seed_known(&history, &one, &two, &three);
+    history
+        .record_play(play(&one, MAR_11 + 8 * HOUR, 10_000, 4 * MIN))
+        .unwrap();
+    for r in [
+        TimeRange::ALL,
+        range(MAR_11, MAR_11 + DAY),
+        range(MAR_11 + 3 * HOUR, MAR_11 + 3 * HOUR),
+    ] {
+        assert_eq!(
+            history.summary(r).unwrap(),
+            ListeningSummary {
+                play_count: history.play_count(r).unwrap(),
+                listening_ms: history.listening_time_ms(r).unwrap(),
+            }
+        );
+    }
+    assert_eq!(
+        history.summary(range(MAR_11, MAR_11 + DAY)).unwrap(),
+        ListeningSummary {
+            play_count: 6,
+            listening_ms: 24 * MIN + 10_000,
+        }
+    );
+    assert_eq!(
+        history.summary(range(2, 1)),
+        Err(HistoryError::InvalidRange)
+    );
+}
+
+#[test]
+fn hours_days_and_summary_agree_for_the_same_range() {
+    let (_, history, one, two, three) = setup();
+    let ids = [&one, &two, &three];
+    // 9 days of mixed plays at every hour, around midnight in both UTC and
+    // UTC-3; every 4th is a skip and every 7th a short jingle.
+    for i in 0..9 * 24i64 {
+        let id = ids[(i % 3) as usize];
+        let started_at = MAR_11 + i * HOUR + (i % 60) * MIN;
+        let record = match i {
+            _ if i % 4 == 0 => play(id, started_at, 15_000, 4 * MIN),
+            _ if i % 7 == 0 => play(id, started_at, 20_000, 20_000),
+            _ => full(id, started_at),
+        };
+        history.record_play(record).unwrap();
+    }
+    for offset in [-180, 0, 330] {
+        for r in [
+            TimeRange::ALL,
+            range(MAR_11 + 2 * DAY + 3 * HOUR, MAR_11 + 6 * DAY),
+        ] {
+            let hours = history.plays_by_hour(r, offset).unwrap();
+            let days = history.plays_by_day(r, offset).unwrap();
+            let summary = history.summary(r).unwrap();
+            assert_eq!(
+                hours.iter().map(|h| h.play_count).sum::<u32>(),
+                summary.play_count
+            );
+            assert_eq!(
+                days.iter().map(|d| d.play_count).sum::<u32>(),
+                summary.play_count
+            );
+            assert_eq!(
+                hours.iter().map(|h| h.listening_ms).sum::<i64>(),
+                summary.listening_ms
+            );
+            assert_eq!(
+                days.iter().map(|d| d.listening_ms).sum::<i64>(),
+                summary.listening_ms
+            );
+            assert!(summary.play_count > 0 && summary.listening_ms > 0);
+        }
+    }
+}
+
+#[test]
+fn new_recordings_counts_first_counted_plays_of_all_time() {
+    let (_, history, one, two, three) = setup();
+    let week = range(MAR_11 + 7 * DAY, MAR_11 + 14 * DAY);
+    assert_eq!(history.new_recordings(TimeRange::ALL).unwrap(), 0);
+
+    // One: first heard before the week, played again in it -> not new.
+    history.record_play(full(&one, MAR_11)).unwrap();
+    history.record_play(full(&one, MAR_11 + 8 * DAY)).unwrap();
+    // Two: only skipped before the week, first really played in it -> new.
+    history
+        .record_play(play(&two, MAR_11 + DAY, 10_000, 4 * MIN))
+        .unwrap();
+    history.record_play(full(&two, MAR_11 + 9 * DAY)).unwrap();
+    // Three: only skipped, even in the week -> never heard, not new.
+    history
+        .record_play(play(&three, MAR_11 + 9 * DAY, 10_000, 4 * MIN))
+        .unwrap();
+
+    assert_eq!(history.new_recordings(week).unwrap(), 1);
+    assert_eq!(history.new_recordings(TimeRange::ALL).unwrap(), 2);
+    assert_eq!(
+        history
+            .new_recordings(range(MAR_11, MAR_11 + 7 * DAY))
+            .unwrap(),
+        1
+    );
+    // Half-open: a range ending exactly at One's first play excludes it.
+    assert_eq!(history.new_recordings(range(0, MAR_11)).unwrap(), 0);
+    assert_eq!(
+        history.new_recordings(range(2, 1)),
+        Err(HistoryError::InvalidRange)
+    );
+}
+
+#[test]
+fn new_recordings_ignores_orphaned_plays_and_follows_the_relink() {
+    let (lib, history, one, two, three) = setup();
+    let week = range(MAR_11 + 7 * DAY, MAR_11 + 14 * DAY);
+    history.record_play(full(&one, MAR_11 + 8 * DAY)).unwrap();
+    history.record_play(full(&two, MAR_11)).unwrap();
+    assert_eq!(history.new_recordings(week).unwrap(), 1);
+
+    // Both leave the library: their plays stay, but with no recording.
+    scan(
+        &lib,
+        "primary",
+        vec![scanned(
+            "content://b1",
+            "Three",
+            "Artist B",
+            "Beta",
+            4 * MIN,
+        )],
+    );
+    assert_eq!(history.play_count(TimeRange::ALL).unwrap(), 2);
+    assert_eq!(history.new_recordings(TimeRange::ALL).unwrap(), 0);
+
+    // Both come back (moved files, new ids); finish_scan relinks their
+    // plays, so Two's old first play is found again and a new play of it
+    // in the week does not make it "new".
+    scan(
+        &lib,
+        "primary",
+        vec![
+            scanned("content://moved/a1", "One", "Artist A", "Alpha", 4 * MIN),
+            scanned("content://moved/a2", "Two", "Artist A", "Alpha", 4 * MIN),
+            scanned("content://b1", "Three", "Artist B", "Beta", 4 * MIN),
+        ],
+    );
+    let new_two = id_of(&lib, "Artist A", "Alpha", "Two");
+    assert_ne!(new_two, two);
+    history
+        .record_play(full(&new_two, MAR_11 + 10 * DAY))
+        .unwrap();
+    history
+        .record_play(full(&three, MAR_11 + 10 * DAY))
+        .unwrap();
+    // One (relinked, first in the week) and Three (first ever) are new.
+    assert_eq!(history.new_recordings(week).unwrap(), 2);
+    assert_eq!(
+        history.new_recordings(range(MAR_11, MAR_11 + DAY)).unwrap(),
+        1
+    );
+}
+
+/// Records one full play at noon UTC of each of `days` (day numbers
+/// relative to Mar 11).
+fn play_on_days(history: &ListeningHistory, id: &str, days: &[i64]) {
+    for day in days {
+        history
+            .record_play(full(id, MAR_11 + day * DAY + 12 * HOUR))
+            .unwrap();
+    }
+}
+
+#[test]
+fn listening_streak_of_an_empty_history_is_zero() {
+    let (_, history, ..) = setup();
+    assert_eq!(
+        history.listening_streak(MAR_11, -180).unwrap(),
+        ListeningStreak {
+            current: 0,
+            best: 0
+        }
+    );
+    assert_eq!(
+        history.listening_streak(MAR_11, 841),
+        Err(HistoryError::InvalidUtcOffset)
+    );
+}
+
+#[test]
+fn listening_streak_holds_until_a_whole_day_passes_without_a_play() {
+    let (_, history, one, ..) = setup();
+    play_on_days(&history, &one, &[0, 1, 2]);
+    let streak_on = |day: i64| {
+        history
+            .listening_streak(MAR_11 + day * DAY + 8 * HOUR, 0)
+            .unwrap()
+    };
+    // Today (day 2) played.
+    assert_eq!(streak_on(2).current, 3);
+    // Day 3, nothing yet today: yesterday's streak still stands.
+    assert_eq!(streak_on(3).current, 3);
+    // Day 4: all of day 3 passed without a play -> broken.
+    assert_eq!(
+        streak_on(4),
+        ListeningStreak {
+            current: 0,
+            best: 3
+        }
+    );
+    // Mid-streak "now" (day 1): plays after today don't extend current.
+    assert_eq!(
+        streak_on(1),
+        ListeningStreak {
+            current: 2,
+            best: 3
+        }
+    );
+}
+
+#[test]
+fn a_one_day_gap_breaks_the_streak_and_best_outlives_it() {
+    let (_, history, one, ..) = setup();
+    // An old 5-day run, then a gap, then 2 days, a 1-day gap, and today.
+    play_on_days(&history, &one, &[0, 1, 2, 3, 4, 10, 11, 13]);
+    assert_eq!(
+        history
+            .listening_streak(MAR_11 + 13 * DAY + 20 * HOUR, 0)
+            .unwrap(),
+        ListeningStreak {
+            current: 1,
+            best: 5
+        }
+    );
+}
+
+#[test]
+fn days_with_only_skips_break_the_streak() {
+    let (_, history, one, ..) = setup();
+    play_on_days(&history, &one, &[0, 2]);
+    // Day 1: lots of listening, but only skips and too-short tracks.
+    for i in 0..10 {
+        history
+            .record_play(play(&one, MAR_11 + DAY + i * HOUR, 30_000, 4 * MIN))
+            .unwrap();
+        history
+            .record_play(play(&one, MAR_11 + DAY + i * HOUR + MIN, 20_000, 20_000))
+            .unwrap();
+    }
+    assert_eq!(
+        history.listening_streak(MAR_11 + 2 * DAY, 0).unwrap(),
+        ListeningStreak {
+            current: 1,
+            best: 1
+        }
+    );
+}
+
+#[test]
+fn listening_streak_uses_the_local_day() {
+    let (_, history, one, ..) = setup();
+    // Mar 10 23:30 and Mar 11 23:30 in UTC-3 (= 02:30 UTC the next day).
+    for day in [0, 1] {
+        history
+            .record_play(full(&one, MAR_11 + day * DAY + 2 * HOUR + 30 * MIN))
+            .unwrap();
+    }
+    // Now: Mar 12 01:00 UTC = Mar 11 22:00 in UTC-3.
+    let now = MAR_11 + DAY + HOUR;
+    assert_eq!(
+        history.listening_streak(now, -180).unwrap(),
+        ListeningStreak {
+            current: 2,
+            best: 2
+        }
+    );
+    // In UTC the same plays are on Mar 11 and Mar 12, and "now" is Mar 12.
+    assert_eq!(history.listening_streak(now, 0).unwrap().current, 2);
+    // In UTC-3 on Mar 13 (local), Mar 12 had no play: broken.
+    assert_eq!(
+        history
+            .listening_streak(MAR_11 + 2 * DAY + 4 * HOUR, -180)
+            .unwrap()
+            .current,
+        0
+    );
+}
+
 /// 100k plays over ~2 years across 2,000 recordings, in an on-disk WAL
-/// database like the app's; each stats query must stay under 50 ms. The
+/// database like the app's; each stats query must stay under 50 ms, and
+/// each query added for the stats mode (`summary`, `new_recordings`,
+/// `listening_streak`, `plays_by_hour` over a year) under 20 ms.
+/// `plays_by_day`/`plays_by_hour` over *all* time stay on the 50 ms budget:
+/// ~25 ms here, almost all of it SQLite's temp B-tree for grouping by an
+/// offset-dependent expression, which no index can serve (`EXPLAIN QUERY
+/// PLAN`: covering `idx_play_started_at` + `USE TEMP B-TREE FOR GROUP BY`).
+/// The
 /// budget is only enforced in an optimized build -- the bundled SQLite is
 /// compiled at -O0 in the test profile and runs ~3x slower there -- so the
 /// meaningful run is the release profile (the one that ships, opt-level
@@ -1031,6 +1402,36 @@ fn load_100k_plays_stats_queries_under_50ms() {
     timed("play_count+listening_time(all)", &mut || {
         history.play_count(TimeRange::ALL).unwrap();
         history.listening_time_ms(TimeRange::ALL).unwrap();
+    });
+    // Stats-mode queries: 20 ms each.
+    let budget = Duration::from_millis(20);
+    let timed = |name: &str, run: &mut dyn FnMut()| {
+        run();
+        let started = Instant::now();
+        run();
+        let elapsed = started.elapsed();
+        println!("{name}: {elapsed:?}");
+        if !cfg!(debug_assertions) {
+            assert!(elapsed < budget, "{name} took {elapsed:?}");
+        }
+    };
+    timed("plays_by_hour(year)", &mut || {
+        history.plays_by_hour(year, -180).unwrap();
+    });
+    timed("summary(all)", &mut || {
+        history.summary(TimeRange::ALL).unwrap();
+    });
+    timed("summary(week)", &mut || {
+        history.summary(week).unwrap();
+    });
+    timed("new_recordings(all)", &mut || {
+        history.new_recordings(TimeRange::ALL).unwrap();
+    });
+    timed("new_recordings(week)", &mut || {
+        history.new_recordings(week).unwrap();
+    });
+    timed("listening_streak", &mut || {
+        history.listening_streak(MAR_11, -180).unwrap();
     });
     timed("recent_plays", &mut || {
         history.recent_plays(50).unwrap();
