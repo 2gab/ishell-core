@@ -14,10 +14,23 @@
 //! stores exactly what the player reported -- how long the track really
 //! played, how long it is, why it ended -- even for a two-second skip.
 //! Whether that event *counts as a play* is decided only when reading, by
-//! the single rule in [`counts_as_play`] / [`counts_as_play_sql`], which
-//! every query here goes through. Changing the rule is therefore a code
-//! change, never a data migration, and it applies retroactively to the whole
-//! history.
+//! the single rule in [`counts_as_play`] / [`counts_as_play_sql`]. Changing
+//! the rule is therefore a code change, never a data migration, and it
+//! applies retroactively to the whole history.
+//!
+//! **Time is raw; counts follow the rule.** Two kinds of numbers come out
+//! of this module, and they deliberately differ:
+//! - [`ListeningHistory::listening_time_ms`] is the *raw* total: every
+//!   `played_ms` in the range, skips included -- time heard is time heard.
+//! - Everything that *counts plays* -- [`ListeningHistory::play_count`],
+//!   the `top_*` rankings, [`ListeningHistory::plays_by_day`]/
+//!   [`ListeningHistory::plays_by_hour`] and
+//!   [`ListeningHistory::recording_stats`] -- only sees plays that pass the
+//!   rule, and the `listening_ms` those return is the time of *those* plays.
+//!   So `listening_time_ms` is ≥ the sum of their `listening_ms` columns
+//!   (equal only when nothing in the range was a non-counting play).
+//! - [`ListeningHistory::recent_plays`] lists every raw event, each marked
+//!   with whether it [`PlayRow::counted`].
 //!
 //! **History survives the library changing under it.** A play references
 //! its recording with `ON DELETE SET NULL` (see
@@ -176,6 +189,7 @@ pub struct RecordingPlays {
     pub artist: String,
     pub album: Option<String>,
     pub play_count: u32,
+    /// Time heard across the *counted* plays only (see the module doc).
     pub listening_ms: i64,
     pub available: bool,
 }
@@ -186,6 +200,7 @@ pub struct ArtistPlays {
     /// artist") -- the same grouping as [`crate::library::Library::artists`].
     pub artist: String,
     pub play_count: u32,
+    /// Time heard across the *counted* plays only (see the module doc).
     pub listening_ms: i64,
 }
 
@@ -194,6 +209,7 @@ pub struct AlbumPlays {
     pub album: String,
     pub artist: String,
     pub play_count: u32,
+    /// Time heard across the *counted* plays only (see the module doc).
     pub listening_ms: i64,
 }
 
@@ -203,6 +219,7 @@ pub struct DayPlays {
     /// `YYYY-MM-DD` in the caller's UTC offset.
     pub day: String,
     pub play_count: u32,
+    /// Time heard across the *counted* plays only (see the module doc).
     pub listening_ms: i64,
 }
 
@@ -211,12 +228,14 @@ pub struct DayPlays {
 pub struct HourPlays {
     pub hour: u32,
     pub play_count: u32,
+    /// Time heard across the *counted* plays only (see the module doc).
     pub listening_ms: i64,
 }
 
-/// One play as listed by [`ListeningHistory::recent_plays`]. Display
-/// fields come from the live recording while it is in the library, from
-/// the snapshot otherwise (`available: false`).
+/// One raw playback event as listed by [`ListeningHistory::recent_plays`]
+/// (counted or not -- see `counted`). Display fields come from the live
+/// recording while it is in the library, from the snapshot otherwise
+/// (`available: false`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayRow {
     pub id: String,
@@ -231,6 +250,11 @@ pub struct PlayRow {
     pub end_reason: EndReason,
     pub context_playlist_id: Option<String>,
     pub available: bool,
+    /// Whether this event counts as a play ([`counts_as_play`] of its
+    /// `played_ms`/`track_ms`), i.e. whether it contributes to
+    /// `play_count`, the `top_*` rankings, `plays_by_*` and
+    /// `recording_stats`.
+    pub counted: bool,
 }
 
 /// All-time stats for one recording, for the library's track preview.
@@ -250,8 +274,9 @@ pub const ALWAYS_COUNTS_AFTER_MS: i64 = 4 * 60 * 1000;
 /// **The** "counts as a play" rule (scrobble-style): the track is at least
 /// [`MIN_TRACK_MS`] long, and at least half of it, or at least
 /// [`ALWAYS_COUNTS_AFTER_MS`], was actually heard. [`counts_as_play_sql`]
-/// is the same rule for SQL; every query in this module uses it, and a test
-/// keeps the two in agreement.
+/// is the same rule for SQL; every query that counts plays uses it (see the
+/// module doc for which ones do and don't), and a test keeps the two in
+/// agreement.
 pub fn counts_as_play(played_ms: i64, track_ms: i64) -> bool {
     track_ms >= MIN_TRACK_MS && (played_ms * 2 >= track_ms || played_ms >= ALWAYS_COUNTS_AFTER_MS)
 }
@@ -266,9 +291,9 @@ pub(crate) fn counts_as_play_sql(alias: &str) -> String {
 }
 
 /// A `counted` CTE: the `play` rows started in `[?1, ?2)` that count (per
-/// [`counts_as_play_sql`]). Every range query below selects from it (or
-/// from [`per_recording_cte`], built on it), so the range semantics and the
-/// counting rule live in exactly one place.
+/// [`counts_as_play_sql`]). Every query that counts plays over a range
+/// selects from it (or from [`per_recording_cte`], built on it), so the
+/// range semantics and the counting rule live in exactly one place.
 fn counted_cte() -> String {
     let rule = counts_as_play_sql("p");
     format!(
@@ -388,30 +413,30 @@ impl ListeningHistory {
 
     /// How many plays in `range` count (see [`counts_as_play`]).
     pub fn play_count(&self, range: TimeRange) -> Result<u32> {
-        let (count, _) = self.totals(range)?;
+        let range = range.validate()?;
+        let conn = self.conn.lock().unwrap();
+        let count = conn.query_row(
+            &format!("{} SELECT COUNT(*) FROM counted", counted_cte()),
+            (range.from_ms, range.to_ms),
+            |row| row.get(0),
+        )?;
         Ok(count)
     }
 
-    /// Total `played_ms` of the plays in `range` that count (see
-    /// [`counts_as_play`]) -- so it always equals the sum of the
-    /// `listening_ms` columns of the `top_*`/`plays_by_*` queries.
+    /// Total time heard in `range`: the sum of **every** play's `played_ms`,
+    /// counted or not (a 20-second skip still adds 20 seconds) -- the one
+    /// query here that does *not* apply [`counts_as_play`]; see the module
+    /// doc.
     pub fn listening_time_ms(&self, range: TimeRange) -> Result<i64> {
-        let (_, listening_ms) = self.totals(range)?;
-        Ok(listening_ms)
-    }
-
-    fn totals(&self, range: TimeRange) -> Result<(u32, i64)> {
         let range = range.validate()?;
         let conn = self.conn.lock().unwrap();
-        let totals = conn.query_row(
-            &format!(
-                "{} SELECT COUNT(*), COALESCE(SUM(played_ms), 0) FROM counted",
-                counted_cte()
-            ),
+        let total = conn.query_row(
+            "SELECT COALESCE(SUM(played_ms), 0) FROM play
+             WHERE started_at >= ?1 AND started_at < ?2",
             (range.from_ms, range.to_ms),
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )?;
-        Ok(totals)
+        Ok(total)
     }
 
     /// The most-played recordings in `range`, most plays first (ties: more
@@ -580,19 +605,20 @@ impl ListeningHistory {
         Ok(hours)
     }
 
-    /// The `limit` most recent counted plays, newest first.
+    /// The `limit` most recent playback events, newest first -- **all** of
+    /// them, skips included, each with [`PlayRow::counted`] saying whether
+    /// it counts as a play.
     pub fn recent_plays(&self, limit: u32) -> Result<Vec<PlayRow>> {
         let conn = self.conn.lock().unwrap();
         let rule = counts_as_play_sql("p");
         let mut statement = conn.prepare(&format!(
             "SELECT p.id, p.recording_id, p.started_at, p.ended_at, p.played_ms, p.track_ms,
                     p.end_reason, p.context_playlist_id,
-                    r.id IS NOT NULL AS available,
+                    r.id IS NOT NULL AS available, {rule} AS counted,
                     CASE WHEN r.id IS NULL THEN p.title ELSE r.title END AS title,
                     CASE WHEN r.id IS NULL THEN p.artist ELSE r.effective_artist END AS artist,
                     CASE WHEN r.id IS NULL THEN p.album ELSE r.album END AS album
              FROM play p LEFT JOIN recording r ON r.id = p.recording_id
-             WHERE {rule}
              ORDER BY p.started_at DESC, p.id DESC
              LIMIT ?1"
         ))?;
@@ -682,6 +708,7 @@ fn play_row_from_sql(row: &Row<'_>) -> rusqlite::Result<PlayRow> {
         end_reason: EndReason::from_db_str(&row.get::<_, String>("end_reason")?),
         context_playlist_id: row.get("context_playlist_id")?,
         available: row.get("available")?,
+        counted: row.get("counted")?,
     })
 }
 

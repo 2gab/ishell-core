@@ -260,7 +260,11 @@ fn every_query_applies_the_counting_rule() {
 
     let all = TimeRange::ALL;
     assert_eq!(history.play_count(all).unwrap(), 1);
-    assert_eq!(history.listening_time_ms(all).unwrap(), 4 * MIN);
+    // Time is raw: all four events' played_ms, not just the counted one.
+    assert_eq!(
+        history.listening_time_ms(all).unwrap(),
+        4 * MIN + MIN + 10_000 + 29_999
+    );
     assert_eq!(history.top_recordings(all, 10).unwrap()[0].play_count, 1);
     assert_eq!(history.top_artists(all, 10).unwrap()[0].play_count, 1);
     assert_eq!(history.top_albums(all, 10).unwrap()[0].play_count, 1);
@@ -272,7 +276,14 @@ fn every_query_applies_the_counting_rule() {
         .map(|hour| hour.play_count)
         .sum();
     assert_eq!(hours, 1);
-    assert_eq!(history.recent_plays(10).unwrap().len(), 1);
+    // recent_plays lists every raw event, flagging which one counted.
+    let counted: Vec<bool> = history
+        .recent_plays(10)
+        .unwrap()
+        .iter()
+        .map(|row| row.counted)
+        .collect();
+    assert_eq!(counted, vec![false, false, false, true]);
     assert_eq!(history.recording_stats(&one).unwrap().play_count, 1);
     assert_eq!(
         history.recording_stats(&one).unwrap().last_played_at,
@@ -321,6 +332,56 @@ fn play_count_and_listening_time_use_half_open_ranges() {
     assert_eq!(
         history.play_count(range(MAR_11 + 1, MAR_11)),
         Err(HistoryError::InvalidRange)
+    );
+    assert_eq!(
+        history.listening_time_ms(range(MAR_11 + 1, MAR_11)),
+        Err(HistoryError::InvalidRange)
+    );
+}
+
+#[test]
+fn listening_time_is_raw_while_counts_follow_the_rule() {
+    let (_, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+    // Two skips on day 0 that don't count: 20 s and 1 min of 4-min tracks.
+    history
+        .record_play(play(&one, MAR_11 + 10 * HOUR, 20_000, 4 * MIN))
+        .unwrap();
+    history
+        .record_play(play(&two, MAR_11 + 11 * HOUR, MIN, 4 * MIN))
+        .unwrap();
+
+    let day0 = range(MAR_11, MAR_11 + DAY);
+    // Counts ignore the skips...
+    assert_eq!(history.play_count(day0).unwrap(), 6);
+    let by_day = history.plays_by_day(day0, 0).unwrap();
+    assert_eq!(by_day[0].play_count, 6);
+    assert_eq!(by_day[0].listening_ms, 24 * MIN);
+    let counted_time: i64 = history
+        .top_recordings(day0, 10)
+        .unwrap()
+        .iter()
+        .map(|row| row.listening_ms)
+        .sum();
+    assert_eq!(counted_time, 24 * MIN);
+    assert_eq!(history.recording_stats(&one).unwrap().play_count, 3);
+    // ...but the time heard during them is still time heard.
+    assert_eq!(
+        history.listening_time_ms(day0).unwrap(),
+        24 * MIN + 20_000 + MIN
+    );
+
+    let recent = history.recent_plays(3).unwrap();
+    assert_eq!(
+        recent
+            .iter()
+            .map(|row| (row.started_at, row.counted))
+            .collect::<Vec<_>>(),
+        vec![
+            (MAR_11 + DAY + HOUR, true),
+            (MAR_11 + 11 * HOUR, false),
+            (MAR_11 + 10 * HOUR, false),
+        ]
     );
 }
 
@@ -513,6 +574,7 @@ fn recent_plays_newest_first_with_all_fields() {
             end_reason: EndReason::Stopped,
             context_playlist_id: Some("playlist-1".to_string()),
             available: true,
+            counted: true,
         }
     );
     assert_eq!(recent[1].started_at, MAR_11 + DAY + HOUR);
