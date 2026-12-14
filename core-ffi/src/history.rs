@@ -291,6 +291,44 @@ impl From<history::RecordingStats> for RecordingStats {
     }
 }
 
+/// Totals for a range: see `ListeningHistoryHandle::summary`.
+#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListeningSummary {
+    /// Plays in range that pass `countsAsPlay`.
+    pub play_count: u32,
+    /// Every `playedMs` in range, skips included.
+    pub listening_ms: i64,
+}
+
+impl From<history::ListeningSummary> for ListeningSummary {
+    fn from(summary: history::ListeningSummary) -> Self {
+        ListeningSummary {
+            play_count: summary.play_count,
+            listening_ms: summary.listening_ms,
+        }
+    }
+}
+
+/// Runs of consecutive local days with a counted play: see
+/// `ListeningHistoryHandle::listeningStreak`.
+#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListeningStreak {
+    /// The run ending today, or ending yesterday if today has no counted
+    /// play yet; 0 once a whole local day passed without one.
+    pub current: u32,
+    /// The longest run in the whole history.
+    pub best: u32,
+}
+
+impl From<history::ListeningStreak> for ListeningStreak {
+    fn from(streak: history::ListeningStreak) -> Self {
+        ListeningStreak {
+            current: streak.current,
+            best: streak.best,
+        }
+    }
+}
+
 /// Whether a play of `played_ms` out of a `track_ms` track counts -- the
 /// same rule every history query applies, exposed so the UI can show it
 /// live (e.g. "this one will count") without duplicating the thresholds.
@@ -359,7 +397,9 @@ impl ListeningHistoryHandle {
         ))
     }
 
-    /// All 24 local hours, zeros included.
+    /// All 24 local hours, zeros included. A play belongs wholly to the
+    /// local hour (and day) it started in, so the hours add up to
+    /// `summary` and to `playsByDay` for the same range.
     pub fn plays_by_hour(
         &self,
         range: TimeRange,
@@ -368,6 +408,34 @@ impl ListeningHistoryHandle {
         Ok(collect(
             self.inner.plays_by_hour(range.into(), utc_offset_minutes)?,
         ))
+    }
+
+    /// Counted `playCount` and raw `listeningMs` in `range`, in one call:
+    /// the same numbers as `playCount` and `listeningTimeMs`.
+    pub fn summary(&self, range: TimeRange) -> Result<ListeningSummary> {
+        Ok(self.inner.summary(range.into())?.into())
+    }
+
+    /// Recordings whose first counted play of all time is in `range`.
+    /// Skips don't count as hearing it; plays of recordings no longer in
+    /// the library are ignored until a rescan relinks them.
+    pub fn new_recordings(&self, range: TimeRange) -> Result<u32> {
+        Ok(self.inner.new_recordings(range.into())?)
+    }
+
+    /// Current and best streaks of local days (same day boundary as
+    /// `playsByDay` for `utcOffsetMinutes`) with at least one counted play,
+    /// as of `nowMs` (Unix ms UTC). A day of only skips breaks a streak;
+    /// today without a play yet does not.
+    pub fn listening_streak(
+        &self,
+        now_ms: i64,
+        utc_offset_minutes: i32,
+    ) -> Result<ListeningStreak> {
+        Ok(self
+            .inner
+            .listening_streak(now_ms, utc_offset_minutes)?
+            .into())
     }
 
     /// Every event, newest first, each flagged with `counted`.
@@ -502,6 +570,34 @@ mod tests {
             Err(HistoryError::InvalidUtcOffset)
         );
         assert!(counts_as_play(15_000, 30_000));
+        assert_eq!(
+            history.summary(all).unwrap(),
+            ListeningSummary {
+                play_count: 1,
+                listening_ms: 210_000,
+            }
+        );
+        assert_eq!(history.new_recordings(all).unwrap(), 1);
+        assert_eq!(
+            history
+                .new_recordings(TimeRange {
+                    from_ms: 2_000,
+                    to_ms: i64::MAX,
+                })
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            history.listening_streak(86_400_000, 0).unwrap(),
+            ListeningStreak {
+                current: 1,
+                best: 1,
+            }
+        );
+        assert_eq!(
+            history.listening_streak(0, 900),
+            Err(HistoryError::InvalidUtcOffset)
+        );
         assert_eq!(history.delete_all_history().unwrap(), 2);
     }
 }
