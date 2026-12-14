@@ -6,6 +6,10 @@
 //! module docs). Exposed as its own object, [`ListeningHistoryHandle`],
 //! opened from a [`LibraryIndex`] so it shares that library's connection,
 //! like [`crate::playlist::open_playlist_store`].
+//!
+//! One rule across every query: **time is always raw** (every `playedMs`,
+//! skips included), **counts follow `countsAsPlay`**. `top*` rankings order
+//! by the counted `playCount` and leave out groups with no counted play.
 
 use std::sync::Arc;
 
@@ -129,9 +133,10 @@ pub struct RecordingPlays {
     pub title: String,
     pub artist: String,
     pub album: Option<String>,
+    /// Plays in this group that pass `countsAsPlay`.
     pub play_count: u32,
-    /// Time heard across the counted plays only; `listeningTimeMs` is the raw
-    /// total, skips included.
+    /// Time heard in this group: every play's `playedMs`, skips included
+    /// (time is always raw; only counts follow `countsAsPlay`).
     pub listening_ms: i64,
     pub available: bool,
 }
@@ -153,9 +158,10 @@ impl From<history::RecordingPlays> for RecordingPlays {
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct ArtistPlays {
     pub artist: String,
+    /// Plays in this group that pass `countsAsPlay`.
     pub play_count: u32,
-    /// Time heard across the counted plays only; `listeningTimeMs` is the raw
-    /// total, skips included.
+    /// Time heard in this group: every play's `playedMs`, skips included
+    /// (time is always raw; only counts follow `countsAsPlay`).
     pub listening_ms: i64,
 }
 
@@ -173,9 +179,10 @@ impl From<history::ArtistPlays> for ArtistPlays {
 pub struct AlbumPlays {
     pub album: String,
     pub artist: String,
+    /// Plays in this group that pass `countsAsPlay`.
     pub play_count: u32,
-    /// Time heard across the counted plays only; `listeningTimeMs` is the raw
-    /// total, skips included.
+    /// Time heard in this group: every play's `playedMs`, skips included
+    /// (time is always raw; only counts follow `countsAsPlay`).
     pub listening_ms: i64,
 }
 
@@ -194,9 +201,10 @@ impl From<history::AlbumPlays> for AlbumPlays {
 pub struct DayPlays {
     /// `YYYY-MM-DD` in the requested UTC offset.
     pub day: String,
+    /// Plays in this group that pass `countsAsPlay`.
     pub play_count: u32,
-    /// Time heard across the counted plays only; `listeningTimeMs` is the raw
-    /// total, skips included.
+    /// Time heard in this group: every play's `playedMs`, skips included
+    /// (time is always raw; only counts follow `countsAsPlay`).
     pub listening_ms: i64,
 }
 
@@ -213,9 +221,10 @@ impl From<history::DayPlays> for DayPlays {
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct HourPlays {
     pub hour: u32,
+    /// Plays in this group that pass `countsAsPlay`.
     pub play_count: u32,
-    /// Time heard across the counted plays only; `listeningTimeMs` is the raw
-    /// total, skips included.
+    /// Time heard in this group: every play's `playedMs`, skips included
+    /// (time is always raw; only counts follow `countsAsPlay`).
     pub listening_ms: i64,
 }
 
@@ -314,32 +323,43 @@ impl ListeningHistoryHandle {
         Ok(self.inner.record_play(play.into())?)
     }
 
+    /// Events in `range` that pass `countsAsPlay`.
     pub fn play_count(&self, range: TimeRange) -> Result<u32> {
         Ok(self.inner.play_count(range.into())?)
     }
 
+    /// Every `playedMs` in `range`, skips included; equals the sum of
+    /// `playsByDay`'s `listeningMs` for the same range.
     pub fn listening_time_ms(&self, range: TimeRange) -> Result<i64> {
         Ok(self.inner.listening_time_ms(range.into())?)
     }
 
+    /// Ordered by counted `playCount`, then raw `listeningMs`; recordings
+    /// with no counted play in `range` are left out.
     pub fn top_recordings(&self, range: TimeRange, limit: u32) -> Result<Vec<RecordingPlays>> {
         Ok(collect(self.inner.top_recordings(range.into(), limit)?))
     }
 
+    /// Same ordering and filtering as `topRecordings`, per effective artist.
     pub fn top_artists(&self, range: TimeRange, limit: u32) -> Result<Vec<ArtistPlays>> {
         Ok(collect(self.inner.top_artists(range.into(), limit)?))
     }
 
+    /// Same ordering and filtering as `topRecordings`, per (artist, album);
+    /// untagged albums are left out.
     pub fn top_albums(&self, range: TimeRange, limit: u32) -> Result<Vec<AlbumPlays>> {
         Ok(collect(self.inner.top_albums(range.into(), limit)?))
     }
 
+    /// Every local day with at least one event (a day of only skips has
+    /// `playCount` 0 and `listeningMs` > 0), oldest first.
     pub fn plays_by_day(&self, range: TimeRange, utc_offset_minutes: i32) -> Result<Vec<DayPlays>> {
         Ok(collect(
             self.inner.plays_by_day(range.into(), utc_offset_minutes)?,
         ))
     }
 
+    /// All 24 local hours, zeros included.
     pub fn plays_by_hour(
         &self,
         range: TimeRange,
@@ -350,6 +370,7 @@ impl ListeningHistoryHandle {
         ))
     }
 
+    /// Every event, newest first, each flagged with `counted`.
     pub fn recent_plays(&self, limit: u32) -> Result<Vec<PlayRow>> {
         Ok(collect(self.inner.recent_plays(limit)?))
     }
@@ -461,7 +482,14 @@ mod tests {
             .map(|row| row.counted)
             .collect();
         assert_eq!(counted, vec![false, true]);
-        assert_eq!(history.top_artists(all, 5).unwrap()[0].artist, "Artist");
+        assert_eq!(
+            history.top_artists(all, 5).unwrap(),
+            vec![ArtistPlays {
+                artist: "Artist".to_string(),
+                play_count: 1,
+                listening_ms: 210_000,
+            }]
+        );
         assert_eq!(
             history.recording_stats(recording_id).unwrap(),
             RecordingStats {
