@@ -1,0 +1,898 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::*;
+use crate::library::{Library, ScanId, ScannedTrack, SourceDescriptor, SourceKind};
+
+const MIN: i64 = 60_000;
+/// 2026-03-11T00:00:00Z.
+const MAR_11: i64 = 1_773_187_200_000;
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 86_400_000;
+
+fn scanned(uri: &str, title: &str, artist: &str, album: &str, duration_ms: i64) -> ScannedTrack {
+    ScannedTrack {
+        uri: uri.to_string(),
+        title: title.to_string(),
+        artist: Some(artist.to_string()),
+        album: Some(album.to_string()),
+        album_artist: None,
+        track_no: Some(1),
+        disc_no: Some(1),
+        year: Some(2001),
+        duration_ms: Some(duration_ms),
+        codec: Some("flac".to_string()),
+        bitrate: None,
+        sample_rate: None,
+        size: Some(1_000),
+        mtime: Some(1_000),
+        mbid: None,
+    }
+}
+
+fn source(root: &str) -> SourceDescriptor {
+    SourceDescriptor {
+        kind: SourceKind::MediaStore,
+        root: root.to_string(),
+    }
+}
+
+fn scan(lib: &Library, root: &str, tracks: Vec<ScannedTrack>) {
+    let id: ScanId = lib.begin_scan(source(root)).unwrap();
+    lib.upsert_batch(&id, tracks).unwrap();
+    lib.finish_scan(id).unwrap();
+}
+
+fn id_of(lib: &Library, artist: &str, album: &str, title: &str) -> String {
+    lib.tracks(artist, Some(album))
+        .unwrap()
+        .into_iter()
+        .find(|track| track.title == title)
+        .unwrap_or_else(|| panic!("no track {title}"))
+        .id
+}
+
+/// A library with three 4-minute tracks: two by Artist A on "Alpha", one
+/// by Artist B on "Beta".
+fn setup() -> (Library, ListeningHistory, String, String, String) {
+    let lib = Library::open(":memory:").unwrap();
+    scan(
+        &lib,
+        "primary",
+        vec![
+            scanned("content://a1", "One", "Artist A", "Alpha", 4 * MIN),
+            scanned("content://a2", "Two", "Artist A", "Alpha", 4 * MIN),
+            scanned("content://b1", "Three", "Artist B", "Beta", 4 * MIN),
+        ],
+    );
+    let one = id_of(&lib, "Artist A", "Alpha", "One");
+    let two = id_of(&lib, "Artist A", "Alpha", "Two");
+    let three = id_of(&lib, "Artist B", "Beta", "Three");
+    let history = ListeningHistory::new(lib.shared_connection());
+    (lib, history, one, two, three)
+}
+
+/// A play of `recording_id` starting at `started_at`, heard for
+/// `played_ms` of a `track_ms` track, with no pauses.
+fn play(recording_id: &str, started_at: i64, played_ms: i64, track_ms: i64) -> PlayRecord {
+    PlayRecord {
+        recording_id: recording_id.to_string(),
+        started_at,
+        ended_at: started_at + played_ms,
+        played_ms,
+        track_ms,
+        end_reason: if played_ms >= track_ms {
+            EndReason::Completed
+        } else {
+            EndReason::Skipped
+        },
+        context_playlist_id: None,
+    }
+}
+
+/// A full (counted) play of a 4-minute track.
+fn full(recording_id: &str, started_at: i64) -> PlayRecord {
+    play(recording_id, started_at, 4 * MIN, 4 * MIN)
+}
+
+fn raw_play_count(lib: &Library) -> i64 {
+    lib.shared_connection()
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM play", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn range(from_ms: i64, to_ms: i64) -> TimeRange {
+    TimeRange { from_ms, to_ms }
+}
+
+// --- record_play validation -------------------------------------------------
+
+#[test]
+fn record_play_rejects_impossible_events() {
+    let (lib, history, one, _, _) = setup();
+    let base = full(&one, MAR_11);
+
+    let cases = [
+        PlayRecord {
+            started_at: -1,
+            ended_at: 1,
+            played_ms: 1,
+            ..base.clone()
+        },
+        PlayRecord {
+            ended_at: MAR_11 - 1,
+            played_ms: 0,
+            ..base.clone()
+        },
+        PlayRecord {
+            played_ms: -1,
+            ..base.clone()
+        },
+        PlayRecord {
+            track_ms: -1,
+            ..base.clone()
+        },
+        // One millisecond more listening than wall-clock time.
+        PlayRecord {
+            played_ms: base.ended_at - base.started_at + 1,
+            ..base.clone()
+        },
+    ];
+    for case in cases {
+        assert!(
+            matches!(
+                history.record_play(case.clone()),
+                Err(HistoryError::InvalidPlay(_))
+            ),
+            "{case:?} should be rejected"
+        );
+    }
+
+    assert_eq!(
+        history.record_play(PlayRecord {
+            recording_id: "no-such-recording".to_string(),
+            ..base.clone()
+        }),
+        Err(HistoryError::UnknownRecording)
+    );
+    assert_eq!(raw_play_count(&lib), 0);
+}
+
+#[test]
+fn record_play_accepts_paused_plays_and_stores_uncounted_ones() {
+    let (lib, history, one, _, _) = setup();
+    // Paused for an hour in the middle: wall-clock span far exceeds
+    // played_ms, which is fine.
+    let paused = PlayRecord {
+        ended_at: MAR_11 + HOUR + 4 * MIN,
+        ..full(&one, MAR_11)
+    };
+    let id = history.record_play(paused).unwrap();
+    assert_eq!(id.len(), 26);
+    // played_ms == ended_at - started_at exactly is valid too.
+    history.record_play(full(&one, MAR_11 + 2 * HOUR)).unwrap();
+    // A 5-second skip is stored (raw event), just never counted.
+    history
+        .record_play(play(&one, MAR_11 + 3 * HOUR, 5_000, 4 * MIN))
+        .unwrap();
+
+    assert_eq!(raw_play_count(&lib), 3);
+    assert_eq!(history.play_count(TimeRange::ALL).unwrap(), 2);
+}
+
+#[test]
+fn play_ids_sort_by_started_at() {
+    let (_, history, one, _, _) = setup();
+    let late = history.record_play(full(&one, MAR_11 + DAY)).unwrap();
+    let early = history.record_play(full(&one, MAR_11)).unwrap();
+    assert!(early < late);
+}
+
+// --- the counting rule --------------------------------------------------------
+
+#[test]
+fn counting_rule_thresholds() {
+    // Half of the track.
+    assert!(counts_as_play(60_000, 120_000));
+    assert!(!counts_as_play(59_999, 120_000));
+    // Four minutes, even when that's under half of a long track.
+    assert!(counts_as_play(4 * MIN, 20 * MIN));
+    assert!(!counts_as_play(4 * MIN - 1, 20 * MIN));
+    // Under 30 seconds never counts, even played in full.
+    assert!(!counts_as_play(29_999, 29_999));
+    assert!(counts_as_play(15_000, 30_000));
+    assert!(!counts_as_play(0, 0));
+}
+
+#[test]
+fn counting_rule_sql_agrees_with_rust() {
+    let conn = Connection::open_in_memory().unwrap();
+    let samples = [
+        0,
+        1,
+        14_999,
+        15_000,
+        29_999,
+        30_000,
+        59_999,
+        60_000,
+        120_000,
+        4 * MIN - 1,
+        4 * MIN,
+        8 * MIN - 2,
+        8 * MIN,
+        20 * MIN,
+    ];
+    let sql = format!(
+        "SELECT {} FROM (SELECT ?1 AS played_ms, ?2 AS track_ms) p",
+        counts_as_play_sql("p")
+    );
+    for &track_ms in &samples {
+        for &played_ms in &samples {
+            let in_sql: bool = conn
+                .query_row(&sql, (played_ms, track_ms), |row| row.get(0))
+                .unwrap();
+            assert_eq!(
+                in_sql,
+                counts_as_play(played_ms, track_ms),
+                "played_ms={played_ms} track_ms={track_ms}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_query_applies_the_counting_rule() {
+    let (_, history, one, _, _) = setup();
+    // One counted play and three that aren't: under half, under 30 s
+    // track, and a full play of a 29.999 s track.
+    history.record_play(full(&one, MAR_11)).unwrap();
+    history
+        .record_play(play(&one, MAR_11 + HOUR, MIN, 4 * MIN))
+        .unwrap();
+    history
+        .record_play(play(&one, MAR_11 + 2 * HOUR, 10_000, 20_000))
+        .unwrap();
+    history
+        .record_play(play(&one, MAR_11 + 3 * HOUR, 29_999, 29_999))
+        .unwrap();
+
+    let all = TimeRange::ALL;
+    assert_eq!(history.play_count(all).unwrap(), 1);
+    assert_eq!(history.listening_time_ms(all).unwrap(), 4 * MIN);
+    assert_eq!(history.top_recordings(all, 10).unwrap()[0].play_count, 1);
+    assert_eq!(history.top_artists(all, 10).unwrap()[0].play_count, 1);
+    assert_eq!(history.top_albums(all, 10).unwrap()[0].play_count, 1);
+    assert_eq!(history.plays_by_day(all, 0).unwrap()[0].play_count, 1);
+    let hours: u32 = history
+        .plays_by_hour(all, 0)
+        .unwrap()
+        .iter()
+        .map(|hour| hour.play_count)
+        .sum();
+    assert_eq!(hours, 1);
+    assert_eq!(history.recent_plays(10).unwrap().len(), 1);
+    assert_eq!(history.recording_stats(&one).unwrap().play_count, 1);
+    assert_eq!(
+        history.recording_stats(&one).unwrap().last_played_at,
+        Some(MAR_11)
+    );
+}
+
+// --- queries ------------------------------------------------------------------
+
+/// Day 0 (Mar 11): One x3, Two x1, Three x2 (all full, 4 min).
+/// Day 1 (Mar 12): Three x1 of 3 min (counted: over half).
+fn seed_known(history: &ListeningHistory, one: &str, two: &str, three: &str) {
+    for i in 0..3 {
+        history.record_play(full(one, MAR_11 + i * HOUR)).unwrap();
+    }
+    history.record_play(full(two, MAR_11 + 4 * HOUR)).unwrap();
+    for i in 0..2 {
+        history
+            .record_play(full(three, MAR_11 + (5 + i) * HOUR))
+            .unwrap();
+    }
+    history
+        .record_play(play(three, MAR_11 + DAY + HOUR, 3 * MIN, 4 * MIN))
+        .unwrap();
+}
+
+#[test]
+fn play_count_and_listening_time_use_half_open_ranges() {
+    let (_, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+
+    assert_eq!(history.play_count(TimeRange::ALL).unwrap(), 7);
+    assert_eq!(
+        history.listening_time_ms(TimeRange::ALL).unwrap(),
+        6 * 4 * MIN + 3 * MIN
+    );
+    // [Mar 11, Mar 12): day 0 only.
+    let day0 = range(MAR_11, MAR_11 + DAY);
+    assert_eq!(history.play_count(day0).unwrap(), 6);
+    assert_eq!(history.listening_time_ms(day0).unwrap(), 6 * 4 * MIN);
+    // `from` is inclusive, `to` exclusive: a range ending exactly at the
+    // first play's start excludes it, one starting there includes it.
+    assert_eq!(history.play_count(range(0, MAR_11)).unwrap(), 0);
+    assert_eq!(history.play_count(range(MAR_11, MAR_11 + 1)).unwrap(), 1);
+    assert_eq!(history.play_count(range(MAR_11, MAR_11)).unwrap(), 0);
+    assert_eq!(
+        history.play_count(range(MAR_11 + 1, MAR_11)),
+        Err(HistoryError::InvalidRange)
+    );
+}
+
+#[test]
+fn top_recordings_ranks_by_count_then_time() {
+    let (_, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+
+    let top = history.top_recordings(TimeRange::ALL, 10).unwrap();
+    let summary: Vec<(&str, u32, i64)> = top
+        .iter()
+        .map(|row| (row.title.as_str(), row.play_count, row.listening_ms))
+        .collect();
+    // One and Three tie at 3 plays; One has more listening time.
+    assert_eq!(
+        summary,
+        vec![
+            ("One", 3, 12 * MIN),
+            ("Three", 3, 11 * MIN),
+            ("Two", 1, 4 * MIN),
+        ]
+    );
+    assert_eq!(top[0].recording_id.as_deref(), Some(one.as_str()));
+    assert_eq!(top[0].artist, "Artist A");
+    assert_eq!(top[0].album.as_deref(), Some("Alpha"));
+    assert!(top.iter().all(|row| row.available));
+
+    assert_eq!(history.top_recordings(TimeRange::ALL, 1).unwrap().len(), 1);
+    let day1 = history
+        .top_recordings(range(MAR_11 + DAY, MAR_11 + 2 * DAY), 10)
+        .unwrap();
+    assert_eq!(day1.len(), 1);
+    assert_eq!(day1[0].title, "Three");
+}
+
+#[test]
+fn top_artists_and_albums_aggregate_with_count_and_time() {
+    let (_, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+
+    assert_eq!(
+        history.top_artists(TimeRange::ALL, 10).unwrap(),
+        vec![
+            ArtistPlays {
+                artist: "Artist A".to_string(),
+                play_count: 4,
+                listening_ms: 16 * MIN,
+            },
+            ArtistPlays {
+                artist: "Artist B".to_string(),
+                play_count: 3,
+                listening_ms: 11 * MIN,
+            },
+        ]
+    );
+    assert_eq!(
+        history.top_albums(TimeRange::ALL, 1).unwrap(),
+        vec![AlbumPlays {
+            album: "Alpha".to_string(),
+            artist: "Artist A".to_string(),
+            play_count: 4,
+            listening_ms: 16 * MIN,
+        }]
+    );
+    assert_eq!(history.top_albums(TimeRange::ALL, 10).unwrap().len(), 2);
+}
+
+#[test]
+fn top_albums_skips_untagged_albums() {
+    let lib = Library::open(":memory:").unwrap();
+    let mut untagged = scanned("content://x", "Loose", "Artist", "", 4 * MIN);
+    untagged.album = None;
+    scan(&lib, "primary", vec![untagged]);
+    let id = lib.tracks("Artist", None).unwrap()[0].id.clone();
+    let history = ListeningHistory::new(lib.shared_connection());
+    history.record_play(full(&id, MAR_11)).unwrap();
+
+    assert!(history.top_albums(TimeRange::ALL, 10).unwrap().is_empty());
+    assert_eq!(history.top_artists(TimeRange::ALL, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn plays_by_day_buckets_in_the_users_timezone() {
+    let (_, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+
+    assert_eq!(
+        history.plays_by_day(TimeRange::ALL, 0).unwrap(),
+        vec![
+            DayPlays {
+                day: "2026-03-11".to_string(),
+                play_count: 6,
+                listening_ms: 24 * MIN,
+            },
+            DayPlays {
+                day: "2026-03-12".to_string(),
+                play_count: 1,
+                listening_ms: 3 * MIN,
+            },
+        ]
+    );
+}
+
+#[test]
+fn a_2330_play_in_utc_minus_3_lands_on_its_local_day() {
+    let (_, history, one, _, _) = setup();
+    // 2026-03-10 23:30 in UTC-3 is 2026-03-11 02:30 UTC.
+    history
+        .record_play(full(&one, MAR_11 + 2 * HOUR + 30 * MIN))
+        .unwrap();
+
+    let local = history.plays_by_day(TimeRange::ALL, -180).unwrap();
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].day, "2026-03-10");
+    assert_eq!(
+        history.plays_by_day(TimeRange::ALL, 0).unwrap()[0].day,
+        "2026-03-11"
+    );
+
+    let hours = history.plays_by_hour(TimeRange::ALL, -180).unwrap();
+    assert_eq!(hours[23].play_count, 1);
+    assert_eq!(
+        history.plays_by_hour(TimeRange::ALL, 0).unwrap()[2].play_count,
+        1
+    );
+    // East of UTC too: +05:30 -> 08:00 local on Mar 11.
+    assert_eq!(
+        history.plays_by_hour(TimeRange::ALL, 330).unwrap()[8].play_count,
+        1
+    );
+}
+
+#[test]
+fn plays_by_hour_returns_all_24_hours() {
+    let (_, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+
+    let hours = history.plays_by_hour(TimeRange::ALL, 0).unwrap();
+    assert_eq!(hours.len(), 24);
+    assert!(hours.iter().enumerate().all(|(i, h)| h.hour == i as u32));
+    let counts: Vec<u32> = hours.iter().map(|h| h.play_count).collect();
+    // Hours 0, 1, 2, 4, 5, 6 on day 0, plus hour 1 again on day 1.
+    let mut expected = vec![0; 24];
+    for (hour, count) in [(0, 1), (1, 2), (2, 1), (4, 1), (5, 1), (6, 1)] {
+        expected[hour] = count;
+    }
+    assert_eq!(counts, expected);
+    assert_eq!(hours[1].listening_ms, 4 * MIN + 3 * MIN);
+}
+
+#[test]
+fn offsets_outside_utc_range_are_rejected() {
+    let (_, history, ..) = setup();
+    assert_eq!(
+        history.plays_by_day(TimeRange::ALL, -721),
+        Err(HistoryError::InvalidUtcOffset)
+    );
+    assert_eq!(
+        history.plays_by_hour(TimeRange::ALL, 841),
+        Err(HistoryError::InvalidUtcOffset)
+    );
+    assert!(history.plays_by_day(TimeRange::ALL, 840).is_ok());
+}
+
+#[test]
+fn recent_plays_newest_first_with_all_fields() {
+    let (_, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+    let with_context = PlayRecord {
+        context_playlist_id: Some("playlist-1".to_string()),
+        end_reason: EndReason::Stopped,
+        ..full(&two, MAR_11 + 2 * DAY)
+    };
+    let id = history.record_play(with_context).unwrap();
+
+    let recent = history.recent_plays(3).unwrap();
+    assert_eq!(recent.len(), 3);
+    assert_eq!(
+        recent[0],
+        PlayRow {
+            id,
+            recording_id: Some(two.clone()),
+            title: "Two".to_string(),
+            artist: "Artist A".to_string(),
+            album: Some("Alpha".to_string()),
+            started_at: MAR_11 + 2 * DAY,
+            ended_at: MAR_11 + 2 * DAY + 4 * MIN,
+            played_ms: 4 * MIN,
+            track_ms: 4 * MIN,
+            end_reason: EndReason::Stopped,
+            context_playlist_id: Some("playlist-1".to_string()),
+            available: true,
+        }
+    );
+    assert_eq!(recent[1].started_at, MAR_11 + DAY + HOUR);
+    assert_eq!(recent[2].started_at, MAR_11 + 6 * HOUR);
+}
+
+#[test]
+fn recording_stats_counts_and_last_played() {
+    let (_, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+
+    assert_eq!(
+        history.recording_stats(&three).unwrap(),
+        RecordingStats {
+            play_count: 3,
+            last_played_at: Some(MAR_11 + DAY + HOUR),
+        }
+    );
+    assert_eq!(
+        history.recording_stats("never-played").unwrap(),
+        RecordingStats {
+            play_count: 0,
+            last_played_at: None,
+        }
+    );
+}
+
+// --- history vs. the library changing ------------------------------------------
+
+#[test]
+fn history_survives_an_unchanged_rescan_and_follows_tag_edits() {
+    let (lib, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+
+    // Same files, but "One" got its artist tag fixed (size/mtime changed).
+    let mut retagged = scanned("content://a1", "One", "Artist B", "Beta", 4 * MIN);
+    retagged.size = Some(2_000);
+    scan(
+        &lib,
+        "primary",
+        vec![
+            retagged,
+            scanned("content://a2", "Two", "Artist A", "Alpha", 4 * MIN),
+            scanned("content://b1", "Three", "Artist B", "Beta", 4 * MIN),
+        ],
+    );
+
+    assert_eq!(history.play_count(TimeRange::ALL).unwrap(), 7);
+    assert_eq!(history.recording_stats(&one).unwrap().play_count, 3);
+    // Live metadata wins: One's plays now count for Artist B.
+    let artists = history.top_artists(TimeRange::ALL, 10).unwrap();
+    assert_eq!(artists[0].artist, "Artist B");
+    assert_eq!(artists[0].play_count, 6);
+}
+
+#[test]
+fn plays_of_a_removed_recording_stay_counted_and_relink_when_it_returns() {
+    let (lib, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+
+    // "One" disappears from the library.
+    scan(
+        &lib,
+        "primary",
+        vec![
+            scanned("content://a2", "Two", "Artist A", "Alpha", 4 * MIN),
+            scanned("content://b1", "Three", "Artist B", "Beta", 4 * MIN),
+        ],
+    );
+    assert!(lib.track(&one).unwrap().is_none());
+
+    assert_eq!(history.play_count(TimeRange::ALL).unwrap(), 7);
+    let top = history.top_recordings(TimeRange::ALL, 10).unwrap();
+    assert_eq!(top[0].title, "One");
+    assert_eq!(top[0].play_count, 3);
+    assert_eq!(top[0].recording_id, None);
+    assert!(!top[0].available);
+    assert_eq!(top[0].artist, "Artist A");
+    assert_eq!(
+        history.top_artists(TimeRange::ALL, 1).unwrap()[0].play_count,
+        4
+    );
+    assert!(
+        history
+            .recent_plays(10)
+            .unwrap()
+            .iter()
+            .any(|row| !row.available)
+    );
+
+    // It comes back at a new URI (moved file) -> a new recording id, and
+    // the orphaned plays follow it.
+    scan(
+        &lib,
+        "primary",
+        vec![
+            scanned(
+                "content://moved/a1",
+                "One",
+                "Artist A",
+                "Alpha",
+                4 * MIN + 500,
+            ),
+            scanned("content://a2", "Two", "Artist A", "Alpha", 4 * MIN),
+            scanned("content://b1", "Three", "Artist B", "Beta", 4 * MIN),
+        ],
+    );
+    let new_one = id_of(&lib, "Artist A", "Alpha", "One");
+    assert_ne!(new_one, one);
+    assert_eq!(
+        history.recording_stats(&new_one).unwrap(),
+        RecordingStats {
+            play_count: 3,
+            last_played_at: Some(MAR_11 + 2 * HOUR),
+        }
+    );
+    let top = history.top_recordings(TimeRange::ALL, 10).unwrap();
+    assert_eq!(top[0].recording_id.as_deref(), Some(new_one.as_str()));
+    assert!(top.iter().all(|row| row.available));
+}
+
+#[test]
+fn removing_a_source_keeps_its_plays() {
+    let (lib, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+    let source_id = lib.sources().unwrap()[0].id.clone();
+    lib.remove_source(&source_id).unwrap();
+
+    assert_eq!(raw_play_count(&lib), 7);
+    assert_eq!(history.play_count(TimeRange::ALL).unwrap(), 7);
+    assert_eq!(history.top_albums(TimeRange::ALL, 10).unwrap().len(), 2);
+
+    // Re-adding the source relinks everything.
+    scan(
+        &lib,
+        "primary",
+        vec![
+            scanned("content://a1", "One", "Artist A", "Alpha", 4 * MIN),
+            scanned("content://a2", "Two", "Artist A", "Alpha", 4 * MIN),
+            scanned("content://b1", "Three", "Artist B", "Beta", 4 * MIN),
+        ],
+    );
+    assert!(
+        history
+            .top_recordings(TimeRange::ALL, 10)
+            .unwrap()
+            .iter()
+            .all(|row| row.available && row.recording_id.is_some())
+    );
+}
+
+#[test]
+fn orphaned_plays_of_untagged_tracks_never_relink() {
+    let lib = Library::open(":memory:").unwrap();
+    let mut untagged = scanned("content://x", "Song", "", "Album", 4 * MIN);
+    untagged.artist = None;
+    scan(&lib, "primary", vec![untagged.clone()]);
+    let id = lib.tracks("unknown artist", Some("Album")).unwrap()[0]
+        .id
+        .clone();
+    let history = ListeningHistory::new(lib.shared_connection());
+    history.record_play(full(&id, MAR_11)).unwrap();
+
+    scan(&lib, "primary", vec![]);
+    untagged.uri = "content://y".to_string();
+    scan(&lib, "primary", vec![untagged]);
+
+    let top = history.top_recordings(TimeRange::ALL, 10).unwrap();
+    assert_eq!(top.len(), 1);
+    assert!(!top[0].available);
+}
+
+// --- deletion ---------------------------------------------------------------------
+
+#[test]
+fn delete_history_removes_only_the_range() {
+    let (lib, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+    // An uncounted play inside the range is deleted too.
+    history
+        .record_play(play(&one, MAR_11 + 10 * HOUR, 1_000, 4 * MIN))
+        .unwrap();
+
+    let deleted = history
+        .delete_history(range(MAR_11 + HOUR, MAR_11 + DAY))
+        .unwrap();
+    // Day 0 at hours 1, 2, 4, 5, 6 (5 plays) plus the uncounted one.
+    assert_eq!(deleted, 6);
+    assert_eq!(raw_play_count(&lib), 2);
+    let left: Vec<i64> = history
+        .recent_plays(10)
+        .unwrap()
+        .iter()
+        .map(|row| row.started_at)
+        .collect();
+    assert_eq!(left, vec![MAR_11 + DAY + HOUR, MAR_11]);
+    assert_eq!(
+        history.delete_history(range(1, 0)),
+        Err(HistoryError::InvalidRange)
+    );
+}
+
+#[test]
+fn delete_all_history_empties_it_and_leaves_the_library_alone() {
+    let (lib, history, one, two, three) = setup();
+    seed_known(&history, &one, &two, &three);
+
+    assert_eq!(history.delete_all_history().unwrap(), 7);
+    assert_eq!(raw_play_count(&lib), 0);
+    assert_eq!(history.play_count(TimeRange::ALL).unwrap(), 0);
+    assert!(history.recent_plays(10).unwrap().is_empty());
+    assert_eq!(lib.artists().unwrap().len(), 2);
+}
+
+// --- migration ------------------------------------------------------------------
+
+#[test]
+fn migration_0003_applies_cleanly_over_an_0002_database_with_existing_data() {
+    let db_path = std::env::temp_dir().join(format!(
+        "ishell-history-migration-{}.sqlite3",
+        ulid::new_ulid()
+    ));
+    let path = db_path.to_str().unwrap().to_string();
+
+    {
+        // A device that already ran 0001 + 0002 before 0003 existed, with
+        // a recording in it.
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(include_str!("../library/migrations/0001_init.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../library/migrations/0002_playlists.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 2i64).unwrap();
+        conn.execute_batch(
+            "INSERT INTO recording
+                (id, title, title_sort, effective_artist, effective_artist_sort, album,
+                 album_sort, duration_ms, added_at, updated_at)
+             VALUES ('rec-1', 'Legacy Track', 'legacy track', 'Legacy Artist', 'legacy artist',
+                     'Legacy Album', 'legacy album', 240000, 0, 0);
+             INSERT INTO source (id, kind, root, added_at, scan_seq)
+             VALUES ('src-1', 'file', 'legacy-root', 0, 1);
+             INSERT INTO location (recording_id, source_id, uri, size, mtime, last_seen_scan)
+             VALUES ('rec-1', 'src-1', 'file:///legacy.mp3', 123, 0, 1);",
+        )
+        .unwrap();
+    }
+
+    let lib = Library::open(&path).unwrap();
+    assert_eq!(
+        lib.tracks("Legacy Artist", Some("Legacy Album"))
+            .unwrap()
+            .len(),
+        1
+    );
+    let history = ListeningHistory::new(lib.shared_connection());
+    history.record_play(full("rec-1", MAR_11)).unwrap();
+    assert_eq!(
+        history.top_albums(TimeRange::ALL, 1).unwrap()[0].album,
+        "Legacy Album"
+    );
+
+    drop(history);
+    drop(lib);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+    }
+}
+
+// --- load -----------------------------------------------------------------------
+
+/// 100k plays over ~2 years across 2,000 recordings, in an on-disk WAL
+/// database like the app's; each stats query must stay under 50 ms. The
+/// budget is only enforced in an optimized build -- the bundled SQLite is
+/// compiled at -O0 in the test profile and runs ~3x slower there -- so the
+/// meaningful run is the release profile (the one that ships, opt-level
+/// "z").
+#[test]
+#[ignore = "load test: `cargo test --release -p ishell-core -- --ignored --nocapture load_100k`"]
+fn load_100k_plays_stats_queries_under_50ms() {
+    use std::time::{Duration, Instant};
+
+    let db_path = std::env::temp_dir().join(format!(
+        "ishell-history-load-test-{}.sqlite3",
+        ulid::new_ulid()
+    ));
+    let lib = Library::open(db_path.to_str().unwrap()).unwrap();
+    let tracks: Vec<ScannedTrack> = (0..2_000)
+        .map(|i| {
+            scanned(
+                &format!("content://{i}"),
+                &format!("Song {i}"),
+                &format!("Artist {}", i % 150),
+                &format!("Album {}", i % 300),
+                3 * MIN + (i % 120) * 1_000,
+            )
+        })
+        .collect();
+    scan(&lib, "primary", tracks);
+    let ids: Vec<String> = lib
+        .shared_connection()
+        .lock()
+        .unwrap()
+        .prepare("SELECT id FROM recording")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let history = ListeningHistory::new(lib.shared_connection());
+
+    let start = MAR_11 - 730 * DAY;
+    {
+        let conn = lib.shared_connection();
+        let conn = conn.lock().unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        drop(conn);
+    }
+    for i in 0..100_000i64 {
+        // Deterministic spread: some skips, mostly full plays.
+        let id = &ids[(i * 7919 % ids.len() as i64) as usize];
+        let played = if i % 5 == 0 { 20_000 } else { 3 * MIN };
+        history
+            .record_play(play(id, start + i * 631_000, played, 3 * MIN))
+            .unwrap();
+    }
+    lib.shared_connection()
+        .lock()
+        .unwrap()
+        .execute_batch("COMMIT")
+        .unwrap();
+
+    let year = range(MAR_11 - 365 * DAY, MAR_11);
+    let budget = Duration::from_millis(50);
+    let timed = |name: &str, run: &mut dyn FnMut()| {
+        run(); // warm the page cache / statement parse
+        let started = Instant::now();
+        run();
+        let elapsed = started.elapsed();
+        println!("{name}: {elapsed:?}");
+        if !cfg!(debug_assertions) {
+            assert!(elapsed < budget, "{name} took {elapsed:?}");
+        }
+    };
+    timed("top_recordings(all)", &mut || {
+        history.top_recordings(TimeRange::ALL, 50).unwrap();
+    });
+    timed("top_artists(all)", &mut || {
+        history.top_artists(TimeRange::ALL, 50).unwrap();
+    });
+    timed("top_albums(all)", &mut || {
+        history.top_albums(TimeRange::ALL, 50).unwrap();
+    });
+    timed("top_recordings(year)", &mut || {
+        history.top_recordings(year, 50).unwrap();
+    });
+    timed("plays_by_day(all)", &mut || {
+        history.plays_by_day(TimeRange::ALL, -180).unwrap();
+    });
+    timed("plays_by_day(year)", &mut || {
+        history.plays_by_day(year, -180).unwrap();
+    });
+    timed("plays_by_hour(all)", &mut || {
+        history.plays_by_hour(TimeRange::ALL, -180).unwrap();
+    });
+    timed("play_count+listening_time(all)", &mut || {
+        history.play_count(TimeRange::ALL).unwrap();
+        history.listening_time_ms(TimeRange::ALL).unwrap();
+    });
+    timed("recent_plays", &mut || {
+        history.recent_plays(50).unwrap();
+    });
+    timed("recording_stats", &mut || {
+        history.recording_stats(&ids[0]).unwrap();
+    });
+    assert_eq!(history.play_count(TimeRange::ALL).unwrap(), 80_000);
+
+    drop(history);
+    drop(lib);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+    }
+}
