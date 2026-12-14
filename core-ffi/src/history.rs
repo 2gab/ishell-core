@@ -130,6 +130,8 @@ pub struct RecordingPlays {
     pub artist: String,
     pub album: Option<String>,
     pub play_count: u32,
+    /// Time heard across the counted plays only; `listeningTimeMs` is the raw
+    /// total, skips included.
     pub listening_ms: i64,
     pub available: bool,
 }
@@ -152,6 +154,8 @@ impl From<history::RecordingPlays> for RecordingPlays {
 pub struct ArtistPlays {
     pub artist: String,
     pub play_count: u32,
+    /// Time heard across the counted plays only; `listeningTimeMs` is the raw
+    /// total, skips included.
     pub listening_ms: i64,
 }
 
@@ -170,6 +174,8 @@ pub struct AlbumPlays {
     pub album: String,
     pub artist: String,
     pub play_count: u32,
+    /// Time heard across the counted plays only; `listeningTimeMs` is the raw
+    /// total, skips included.
     pub listening_ms: i64,
 }
 
@@ -189,6 +195,8 @@ pub struct DayPlays {
     /// `YYYY-MM-DD` in the requested UTC offset.
     pub day: String,
     pub play_count: u32,
+    /// Time heard across the counted plays only; `listeningTimeMs` is the raw
+    /// total, skips included.
     pub listening_ms: i64,
 }
 
@@ -206,6 +214,8 @@ impl From<history::DayPlays> for DayPlays {
 pub struct HourPlays {
     pub hour: u32,
     pub play_count: u32,
+    /// Time heard across the counted plays only; `listeningTimeMs` is the raw
+    /// total, skips included.
     pub listening_ms: i64,
 }
 
@@ -233,6 +243,8 @@ pub struct PlayRow {
     pub end_reason: EndReason,
     pub context_playlist_id: Option<String>,
     pub available: bool,
+    /// Whether this event counts as a play (see `countsAsPlay`).
+    pub counted: bool,
 }
 
 impl From<history::PlayRow> for PlayRow {
@@ -250,6 +262,7 @@ impl From<history::PlayRow> for PlayRow {
             end_reason: row.end_reason.into(),
             context_playlist_id: row.context_playlist_id,
             available: row.available,
+            counted: row.counted,
         }
     }
 }
@@ -408,6 +421,16 @@ mod tests {
             context_playlist_id: None,
         };
         history.record_play(play.clone()).unwrap();
+        // A skip: stored, adds to listening time, but doesn't count.
+        history
+            .record_play(PlayRecord {
+                started_at: 300_000,
+                ended_at: 310_000,
+                played_ms: 10_000,
+                end_reason: EndReason::Skipped,
+                ..play.clone()
+            })
+            .unwrap();
         assert_eq!(
             history.record_play(PlayRecord {
                 ended_at: 0,
@@ -430,6 +453,14 @@ mod tests {
             to_ms: i64::MAX,
         };
         assert_eq!(history.play_count(all).unwrap(), 1);
+        assert_eq!(history.listening_time_ms(all).unwrap(), 210_000);
+        let counted: Vec<bool> = history
+            .recent_plays(10)
+            .unwrap()
+            .iter()
+            .map(|row| row.counted)
+            .collect();
+        assert_eq!(counted, vec![false, true]);
         assert_eq!(history.top_artists(all, 5).unwrap()[0].artist, "Artist");
         assert_eq!(
             history.recording_stats(recording_id).unwrap(),
@@ -443,6 +474,6 @@ mod tests {
             Err(HistoryError::InvalidUtcOffset)
         );
         assert!(counts_as_play(15_000, 30_000));
-        assert_eq!(history.delete_all_history().unwrap(), 1);
+        assert_eq!(history.delete_all_history().unwrap(), 2);
     }
 }
