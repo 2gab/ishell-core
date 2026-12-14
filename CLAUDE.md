@@ -14,8 +14,9 @@ LICENSE).
   repositório). Todo trabalho novo é um branch por tarefa.
 - Commits em [Conventional Commits](https://www.conventionalcommits.org/), em inglês.
 - **Nunca dar push, abrir PR ou fazer merge.** Ao terminar uma tarefa: escrever o corpo
-  do PR em `/tmp/pr-<branch>.md` e entregar ao usuário os comandos prontos para rodar
-  (`git push -u origin <branch>`, `gh pr create ...`). Parar aí.
+  do PR em `~/pr-<nome>.md` (não em `/tmp`, que se perde) e entregar ao usuário os
+  comandos prontos para rodar (`git push -u origin <branch>`, `gh pr create ...`).
+  Parar aí.
 - Subagentes usados nesta tarefa só devem ler (sem Edit/Write/Bash de escrita).
 - Todo arquivo novo (`.rs`, `.toml`, `.sh`, `.yml`, etc.) leva
   `SPDX-License-Identifier: GPL-3.0-or-later` nas primeiras linhas (comentário `//` em

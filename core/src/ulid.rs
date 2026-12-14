@@ -21,7 +21,13 @@ pub fn new_ulid() -> String {
         .duration_since(UNIX_EPOCH)
         .expect("system clock is before the Unix epoch")
         .as_millis() as u64;
+    new_ulid_at(timestamp_ms)
+}
 
+/// Generates a new ULID whose time component is `timestamp_ms` instead of
+/// "now" -- e.g. a play's `started_at`, so play ids sort by when the play
+/// happened rather than by when it was recorded.
+pub fn new_ulid_at(timestamp_ms: u64) -> String {
     let mut random = [0u8; 10];
     getrandom::fill(&mut random).expect("OS randomness source is unavailable");
 

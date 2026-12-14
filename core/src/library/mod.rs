@@ -255,7 +255,7 @@ fn track_row_from_sql(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
 
 /// "Unknown artist", the fallback used when a recording has neither
 /// `album_artist` nor `artist` tagged.
-const UNKNOWN_ARTIST: &str = "unknown artist";
+pub(crate) const UNKNOWN_ARTIST: &str = "unknown artist";
 
 fn effective_artist(album_artist: &Option<String>, artist: &Option<String>) -> String {
     album_artist
@@ -384,6 +384,10 @@ impl Library {
         // gone, see docs/adr/0002-identity-vs-sources.md) matches one that
         // just (re)appeared -- see crate::playlist::relink_orphaned_items.
         let relinked = crate::playlist::relink_orphaned_items(&tx)?;
+        // Same for listening history: plays orphaned by an earlier scan
+        // point back at the recording that just reappeared. Not counted in
+        // `relinked` (that field is documented as playlist items only).
+        crate::history::relink_orphaned_plays(&tx)?;
 
         tx.commit()?;
 
