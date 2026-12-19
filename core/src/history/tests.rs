@@ -1586,21 +1586,48 @@ fn tracks_under_30_seconds_are_never_skips() {
 }
 
 #[test]
-fn a_play_that_does_not_count_is_a_skip_whatever_ended_it() {
-    let (_lib, history, one, _, _) = setup();
-    let reasons = [EndReason::Skipped, EndReason::Stopped, EndReason::Error];
-    for (i, end_reason) in reasons.into_iter().enumerate() {
+fn stopping_or_failing_early_in_a_track_is_not_a_skip() {
+    let (_lib, history, one, two, three) = setup();
+    for i in 0..3 {
+        let at = MAR_11 + i * HOUR;
         record_all(
             &history,
-            [PlayRecord {
-                end_reason,
-                ..skip(&one, MAR_11 + i as i64 * HOUR)
-            }],
+            [
+                // The user stopped the player, or the queue ended.
+                PlayRecord {
+                    end_reason: EndReason::Stopped,
+                    ..skip(&one, at)
+                },
+                PlayRecord {
+                    end_reason: EndReason::Error,
+                    ..skip(&two, at)
+                },
+            ],
         );
     }
+    assert_eq!(history.most_skipped(TimeRange::ALL, 10).unwrap(), vec![]);
+
+    // They don't top up a single real skip to the minimum, nor add to the
+    // count of a recording that is listed.
+    record_all(
+        &history,
+        [
+            skip(&one, MAR_11 + 4 * HOUR),
+            skip(&three, MAR_11),
+            skip(&three, MAR_11 + HOUR),
+            PlayRecord {
+                end_reason: EndReason::Stopped,
+                ..skip(&three, MAR_11 + 2 * HOUR)
+            },
+            PlayRecord {
+                end_reason: EndReason::Error,
+                ..skip(&three, MAR_11 + 3 * HOUR)
+            },
+        ],
+    );
     assert_eq!(
         skips(&history, TimeRange::ALL, 10),
-        [("One".to_string(), 3)]
+        [("Three".to_string(), 2)]
     );
 }
 

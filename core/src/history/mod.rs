@@ -36,11 +36,12 @@
 //! - [`ListeningHistory::new_recordings`] and
 //!   [`ListeningHistory::listening_streak`] only ever look at counted plays:
 //!   a skip neither makes a recording "heard" nor keeps a streak alive.
-//! - [`ListeningHistory::most_skipped`] is the one query about the plays
-//!   that *don't* count: a **skip** is a play of a track of at least
-//!   [`MIN_TRACK_MS`] that fails [`counts_as_play`], whatever its
-//!   [`EndReason`]. Shorter tracks can never count, so not counting says
-//!   nothing about them: they are neither plays nor skips.
+//! - [`ListeningHistory::most_skipped`] is the one query about plays that
+//!   *don't* count: a **skip** is a play the user moved on from
+//!   ([`EndReason::Skipped`]) that fails [`counts_as_play`], of a track of at
+//!   least [`MIN_TRACK_MS`]. Stopping the player, the queue ending and a
+//!   playback error say nothing about the track, so they are never skips.
+//!   Nor are shorter tracks, which can never count in the first place.
 //!
 //! What happened to *playlists* in a range (commits, created playlists,
 //! tracks added/removed) is
@@ -365,11 +366,14 @@ pub(crate) fn counts_as_play_sql(alias: &str) -> String {
 }
 
 /// Whether a `play` row aliased `alias` is a skip, as a SQL boolean
-/// expression: long enough that it could have counted, but
-/// [`counts_as_play_sql`] says it didn't.
+/// expression: the user moved on ([`EndReason::Skipped`]) from a track long
+/// enough to count, before [`counts_as_play_sql`] says it did.
 fn is_skip_sql(alias: &str) -> String {
     let counts = counts_as_play_sql(alias);
-    format!("({alias}.track_ms >= {MIN_TRACK_MS} AND NOT {counts})")
+    let skipped = EndReason::Skipped.as_db_str();
+    format!(
+        "({alias}.track_ms >= {MIN_TRACK_MS} AND NOT {counts} AND {alias}.end_reason = '{skipped}')"
+    )
 }
 
 /// An `in_range` CTE: every `play` row started in `[?1, ?2)`, with a
@@ -594,14 +598,15 @@ impl ListeningHistory {
         let range = range.validate()?;
         let conn = self.conn.lock().unwrap();
         // Aggregate on `play` alone, then join the few groups left, with
-        // the linked branch pinned to the covering per-recording index:
-        // same reasoning as per_recording_cte().
+        // the linked branch pinned to idx_play_skipped, which covers it and
+        // is already in GROUP BY order: same reasoning as
+        // per_recording_cte(), over an index of skipped plays only.
         let is_skip = is_skip_sql("p");
         let mut statement = conn.prepare(&format!(
             "WITH skipped AS (
                 SELECT p.recording_id, COUNT(*) AS skips, MAX(p.started_at) AS last_skipped,
                        NULL AS title, NULL AS title_sort, NULL AS artist
-                FROM play p INDEXED BY idx_play_recording_started_at
+                FROM play p INDEXED BY idx_play_skipped
                 WHERE p.recording_id IS NOT NULL
                   AND p.started_at >= ?1 AND p.started_at < ?2 AND {is_skip}
                 GROUP BY p.recording_id

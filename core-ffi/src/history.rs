@@ -10,7 +10,8 @@
 //! One rule across every query: **time is always raw** (every `playedMs`,
 //! skips included), **counts follow `countsAsPlay`**. `top*` rankings order
 //! by the counted `playCount` and leave out groups with no counted play.
-//! `mostSkipped` is the opposite list: the plays that didn't count.
+//! `mostSkipped` is the opposite list: plays the user skipped before they
+//! counted.
 //! Playlist stats are on [`crate::playlist::PlaylistStoreHandle`].
 
 use std::sync::Arc;
@@ -402,9 +403,9 @@ impl ListeningHistoryHandle {
     }
 
     /// Recordings skipped at least twice in `range`, most skips first, then
-    /// most recently skipped. A skip is a play of a track of 30 s or more
-    /// that fails `countsAsPlay`, whatever its `EndReason`; shorter tracks
-    /// are never skips.
+    /// most recently skipped. A skip is a play that ended with
+    /// `EndReason.SKIPPED` and fails `countsAsPlay`, of a track of 30 s or
+    /// more. Stopping, the queue ending and playback errors are never skips.
     pub fn most_skipped(&self, range: TimeRange, limit: u32) -> Result<Vec<RecordingSkips>> {
         Ok(collect(self.inner.most_skipped(range.into(), limit)?))
     }
