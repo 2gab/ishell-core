@@ -142,6 +142,7 @@ fn replay_commit(conn: &Connection, commit_id: &str, start: Vec<ItemRow>) -> Vec
 fn db_snapshot(lib: &Library) -> Vec<String> {
     const TABLES: &[&str] = &[
         "playlist",
+        "playlist_creation",
         "playlist_commit",
         "playlist_operation",
         "playlist_commit_item",
@@ -1143,4 +1144,248 @@ fn checkout_after_append_shows_the_new_items() {
         store.append_to_playlist(&q.id, vec![ids[4].clone()]),
         Err(PlaylistError::PlaylistCheckedOut)
     ));
+}
+
+// --- playlist_activity ------------------------------------------------------
+
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+/// 2026-03-11T00:00:00Z.
+const MAR_11: i64 = 1_773_187_200_000;
+
+fn range(from_ms: i64, to_ms: i64) -> TimeRange {
+    TimeRange { from_ms, to_ms }
+}
+
+fn activity(
+    commits: u32,
+    merges: u32,
+    branches: u32,
+    added: u32,
+    removed: u32,
+) -> PlaylistActivity {
+    PlaylistActivity {
+        commits,
+        merges,
+        branches,
+        added,
+        removed,
+    }
+}
+
+/// The store stamps everything with the real clock; these move a commit /
+/// a playlist's creation to a known instant.
+fn date_commit(lib: &Library, commit_id: &str, at: i64) {
+    let conn = lib.shared_connection();
+    let changed = conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE playlist_commit SET created_at = ?1 WHERE id = ?2",
+            (at, commit_id),
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+fn date_creation(lib: &Library, playlist_id: &str, at: i64) {
+    let conn = lib.shared_connection();
+    let changed = conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE playlist_creation SET created_at = ?1 WHERE playlist_id = ?2",
+            (at, playlist_id),
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+#[test]
+fn activity_is_all_zeros_without_playlists_and_rejects_a_backwards_range() {
+    let (_lib, store) = store();
+    let zeros = activity(0, 0, 0, 0, 0);
+    assert_eq!(store.playlist_activity(TimeRange::ALL).unwrap(), zeros);
+    assert_eq!(store.playlist_activity(range(5, 5)).unwrap(), zeros);
+    assert!(matches!(
+        store.playlist_activity(range(6, 5)),
+        Err(PlaylistError::InvalidRange)
+    ));
+}
+
+#[test]
+fn activity_sums_only_the_commits_inside_the_half_open_range() {
+    let (lib, store) = store();
+    let ids = seed_library(&lib, FIVE_SONGS);
+
+    store.worktree_replace(ids[..3].to_vec()).unwrap();
+    let p = store
+        .create_playlist("p", PlaylistSource::Worktree)
+        .unwrap();
+    let first = store.log(&p.id).unwrap()[0].id.clone(); // +3 -0
+
+    // +1 -2, plus a move that must count as neither.
+    let items = store.worktree().unwrap().items;
+    store.worktree_remove(&items[0].item_id).unwrap();
+    store.worktree_remove(&items[1].item_id).unwrap();
+    store.worktree_insert(None, vec![ids[3].clone()]).unwrap();
+    store.worktree_move(&items[2].item_id, None).unwrap();
+    let second = store.commit("swap").unwrap();
+    assert_eq!((second.added, second.removed), (1, 2));
+
+    store
+        .worktree_insert(None, vec![ids[4].clone(), ids[0].clone()])
+        .unwrap();
+    let third = store.commit("more").unwrap(); // +2 -0
+
+    date_creation(&lib, &p.id, MAR_11 - DAY);
+    date_commit(&lib, &first, MAR_11 - 1);
+    date_commit(&lib, &second.id, MAR_11);
+    date_commit(&lib, &third.id, MAR_11 + DAY);
+
+    let day = store.playlist_activity(range(MAR_11, MAR_11 + DAY));
+    assert_eq!(day.unwrap(), activity(1, 0, 0, 1, 2));
+    let two_days = store.playlist_activity(range(MAR_11, MAR_11 + DAY + 1));
+    assert_eq!(two_days.unwrap(), activity(2, 0, 0, 3, 2));
+    let all = store.playlist_activity(TimeRange::ALL);
+    assert_eq!(all.unwrap(), activity(3, 0, 1, 6, 2));
+}
+
+#[test]
+fn activity_counts_a_merge_once_as_a_commit_and_as_a_merge() {
+    let (lib, store, ids, p, q) = checked_out_p_and_inactive_q();
+    let on_q = store
+        .append_to_playlist(&q.id, vec![ids[2].clone()])
+        .unwrap();
+    store.worktree_insert(None, vec![ids[2].clone()]).unwrap();
+    let merge = store.commit("merge q").unwrap();
+    assert_eq!(store.log(&p.id).unwrap()[0].id, merge.id);
+    assert_eq!(
+        store.playlist_activity(TimeRange::ALL).unwrap(),
+        activity(3, 0, 2, 4, 0)
+    );
+
+    // No operation makes merges yet: write the second parent the way one
+    // will have to.
+    lib.shared_connection()
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE playlist_commit SET merge_parent_commit_id = ?1 WHERE id = ?2",
+            (&on_q.id, &merge.id),
+        )
+        .unwrap();
+    assert_eq!(
+        store.playlist_activity(TimeRange::ALL).unwrap(),
+        activity(3, 1, 2, 4, 0)
+    );
+
+    date_commit(&lib, &merge.id, MAR_11);
+    let day = store.playlist_activity(range(MAR_11, MAR_11 + DAY));
+    assert_eq!(day.unwrap(), activity(1, 1, 0, 1, 0));
+    let before = store.playlist_activity(range(MAR_11 - DAY, MAR_11));
+    assert_eq!(before.unwrap(), activity(0, 0, 0, 0, 0));
+}
+
+#[test]
+fn activity_counts_created_playlists_even_after_they_are_deleted() {
+    let (lib, store, ids, _p, q) = checked_out_p_and_inactive_q();
+    // q shares p's commit: two branches, one commit, its +2 counted once.
+    assert_eq!(
+        store.playlist_activity(TimeRange::ALL).unwrap(),
+        activity(1, 0, 2, 2, 0)
+    );
+
+    let empty = store
+        .create_playlist("empty", PlaylistSource::Empty)
+        .unwrap();
+    store
+        .append_to_playlist(&empty.id, vec![ids[0].clone()])
+        .unwrap();
+    let before = store.playlist_activity(TimeRange::ALL).unwrap();
+    assert_eq!(before, activity(3, 0, 3, 3, 0));
+
+    store.rename_playlist(&q.id, "renamed").unwrap();
+    store.delete_playlist(&empty.id).unwrap();
+    assert_eq!(store.playlist_activity(TimeRange::ALL).unwrap(), before);
+
+    date_creation(&lib, &empty.id, MAR_11);
+    let day = store.playlist_activity(range(MAR_11, MAR_11 + DAY));
+    assert_eq!(day.unwrap(), activity(0, 0, 1, 0, 0));
+}
+
+#[test]
+fn activity_at_2330_in_utc_minus_3_lands_on_its_local_day() {
+    let (lib, store) = store();
+    let ids = seed_library(&lib, FIVE_SONGS);
+    store.worktree_replace(ids[..2].to_vec()).unwrap();
+    let late = store
+        .create_playlist("late", PlaylistSource::Worktree)
+        .unwrap();
+    let commit = store.log(&late.id).unwrap()[0].id.clone();
+    // 23:30 on March 10th in UTC-3 is already 02:30 on the 11th in UTC.
+    let at = MAR_11 + 2 * HOUR + HOUR / 2;
+    date_commit(&lib, &commit, at);
+    date_creation(&lib, &late.id, at);
+
+    // Local midnights in UTC-3 are 03:00 UTC.
+    let local_11 = MAR_11 + 3 * HOUR;
+    let on_10 = store.playlist_activity(range(local_11 - DAY, local_11));
+    assert_eq!(on_10.unwrap(), activity(1, 0, 1, 2, 0));
+    let on_11 = store.playlist_activity(range(local_11, local_11 + DAY));
+    assert_eq!(on_11.unwrap(), activity(0, 0, 0, 0, 0));
+}
+
+#[test]
+fn migration_0004_applies_cleanly_over_an_0003_database_with_existing_data() {
+    let db_path = std::env::temp_dir().join(format!(
+        "ishell-activity-migration-{}.sqlite3",
+        ulid::new_ulid()
+    ));
+    let path = db_path.to_str().unwrap().to_string();
+
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for sql in [
+            include_str!("../library/migrations/0001_init.sql"),
+            include_str!("../library/migrations/0002_playlists.sql"),
+            include_str!("../library/migrations/0003_listening_history.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 3i64).unwrap();
+        conn.execute_batch(
+            "INSERT INTO playlist_commit VALUES ('c1', NULL, 'one', 1000, 4, 0);
+             INSERT INTO playlist_commit VALUES ('c2', 'c1', 'two', 2000, 1, 3);
+             INSERT INTO playlist VALUES ('p1', 'old mix', 'c2', 1000, 2000);",
+        )
+        .unwrap();
+    }
+
+    let lib = Library::open(&path).unwrap();
+    let store = SqlitePlaylistStore::new(lib.shared_connection());
+    // The old commits and the surviving playlist keep their real dates;
+    // none of them is a merge.
+    assert_eq!(
+        store.playlist_activity(range(0, 3000)).unwrap(),
+        activity(2, 0, 1, 5, 3)
+    );
+    assert_eq!(
+        store.playlist_activity(range(2000, 3000)).unwrap(),
+        activity(1, 0, 0, 1, 3)
+    );
+    // And the migrated database keeps recording.
+    store.create_playlist("new", PlaylistSource::Empty).unwrap();
+    store.delete_playlist("p1").unwrap();
+    assert_eq!(
+        store.playlist_activity(TimeRange::ALL).unwrap(),
+        activity(3, 0, 2, 5, 3)
+    );
+
+    drop(store);
+    drop(lib);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+    }
 }

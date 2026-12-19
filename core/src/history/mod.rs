@@ -186,7 +186,7 @@ impl TimeRange {
         to_ms: i64::MAX,
     };
 
-    fn validate(self) -> Result<Self> {
+    pub(crate) fn validate(self) -> Result<Self> {
         if self.from_ms > self.to_ms {
             return Err(HistoryError::InvalidRange);
         }
