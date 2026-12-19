@@ -10,6 +10,8 @@
 //! One rule across every query: **time is always raw** (every `playedMs`,
 //! skips included), **counts follow `countsAsPlay`**. `top*` rankings order
 //! by the counted `playCount` and leave out groups with no counted play.
+//! `mostSkipped` is the opposite list: the plays that didn't count.
+//! Playlist stats are on [`crate::playlist::PlaylistStoreHandle`].
 
 use std::sync::Arc;
 
@@ -151,6 +153,27 @@ impl From<history::RecordingPlays> for RecordingPlays {
             play_count: row.play_count,
             listening_ms: row.listening_ms,
             available: row.available,
+        }
+    }
+}
+
+/// One recording's skips: see `ListeningHistoryHandle::mostSkipped`.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct RecordingSkips {
+    /// `None` when the recording has left the library.
+    pub recording_id: Option<String>,
+    pub title: String,
+    pub artist: String,
+    pub skips: u32,
+}
+
+impl From<history::RecordingSkips> for RecordingSkips {
+    fn from(row: history::RecordingSkips) -> Self {
+        RecordingSkips {
+            recording_id: row.recording_id,
+            title: row.title,
+            artist: row.artist,
+            skips: row.skips,
         }
     }
 }
@@ -378,6 +401,14 @@ impl ListeningHistoryHandle {
         Ok(collect(self.inner.top_recordings(range.into(), limit)?))
     }
 
+    /// Recordings skipped at least twice in `range`, most skips first, then
+    /// most recently skipped. A skip is a play of a track of 30 s or more
+    /// that fails `countsAsPlay`, whatever its `EndReason`; shorter tracks
+    /// are never skips.
+    pub fn most_skipped(&self, range: TimeRange, limit: u32) -> Result<Vec<RecordingSkips>> {
+        Ok(collect(self.inner.most_skipped(range.into(), limit)?))
+    }
+
     /// Same ordering and filtering as `topRecordings`, per effective artist.
     pub fn top_artists(&self, range: TimeRange, limit: u32) -> Result<Vec<ArtistPlays>> {
         Ok(collect(self.inner.top_artists(range.into(), limit)?))
@@ -559,7 +590,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            history.recording_stats(recording_id).unwrap(),
+            history.recording_stats(recording_id.clone()).unwrap(),
             RecordingStats {
                 play_count: 1,
                 last_played_at: Some(1_000),
@@ -570,6 +601,8 @@ mod tests {
             Err(HistoryError::InvalidUtcOffset)
         );
         assert!(counts_as_play(15_000, 30_000));
+        // One skip so far: below the minimum of two.
+        assert_eq!(history.most_skipped(all, 5).unwrap(), vec![]);
         assert_eq!(
             history.summary(all).unwrap(),
             ListeningSummary {
@@ -598,6 +631,26 @@ mod tests {
             history.listening_streak(0, 900),
             Err(HistoryError::InvalidUtcOffset)
         );
-        assert_eq!(history.delete_all_history().unwrap(), 2);
+        history
+            .record_play(PlayRecord {
+                recording_id: recording_id.clone(),
+                started_at: 400_000,
+                ended_at: 410_000,
+                played_ms: 10_000,
+                track_ms: 200_000,
+                end_reason: EndReason::Skipped,
+                context_playlist_id: None,
+            })
+            .unwrap();
+        assert_eq!(
+            history.most_skipped(all, 5).unwrap(),
+            vec![RecordingSkips {
+                recording_id: Some(recording_id),
+                title: "Song".to_string(),
+                artist: "Artist".to_string(),
+                skips: 2,
+            }]
+        );
+        assert_eq!(history.delete_all_history().unwrap(), 3);
     }
 }

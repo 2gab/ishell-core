@@ -36,6 +36,16 @@
 //! - [`ListeningHistory::new_recordings`] and
 //!   [`ListeningHistory::listening_streak`] only ever look at counted plays:
 //!   a skip neither makes a recording "heard" nor keeps a streak alive.
+//! - [`ListeningHistory::most_skipped`] is the one query about the plays
+//!   that *don't* count: a **skip** is a play of a track of at least
+//!   [`MIN_TRACK_MS`] that fails [`counts_as_play`], whatever its
+//!   [`EndReason`]. Shorter tracks can never count, so not counting says
+//!   nothing about them: they are neither plays nor skips.
+//!
+//! What happened to *playlists* in a range (commits, created playlists,
+//! tracks added/removed) is
+//! [`crate::playlist::PlaylistStore::playlist_activity`], over the same
+//! [`TimeRange`].
 //!
 //! **One "local day" everywhere.** Every query that buckets by local time
 //! ([`ListeningHistory::plays_by_day`], [`ListeningHistory::plays_by_hour`],
@@ -212,6 +222,19 @@ pub struct RecordingPlays {
     pub available: bool,
 }
 
+/// One recording's skips in a range, for [`ListeningHistory::most_skipped`].
+/// `recording_id` is `None` for plays whose recording has left the library,
+/// grouped by their snapshot like in [`RecordingPlays`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingSkips {
+    pub recording_id: Option<String>,
+    pub title: String,
+    /// The effective artist, as in [`ArtistPlays::artist`].
+    pub artist: String,
+    /// Always at least [`MIN_SKIPS`].
+    pub skips: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtistPlays {
     /// The effective artist (album artist, else artist, else "unknown
@@ -318,6 +341,9 @@ pub struct ListeningStreak {
 pub const MIN_TRACK_MS: i64 = 30_000;
 /// Hearing at least this much always counts, however long the track is.
 pub const ALWAYS_COUNTS_AFTER_MS: i64 = 4 * 60 * 1000;
+/// Fewer skips than this in a range and a recording is not listed by
+/// [`ListeningHistory::most_skipped`]: one skip is not a habit.
+pub const MIN_SKIPS: u32 = 2;
 
 /// **The** "counts as a play" rule (scrobble-style): the track is at least
 /// [`MIN_TRACK_MS`] long, and at least half of it, or at least
@@ -336,6 +362,14 @@ pub(crate) fn counts_as_play_sql(alias: &str) -> String {
         "({alias}.track_ms >= {MIN_TRACK_MS} AND ({alias}.played_ms * 2 >= {alias}.track_ms \
          OR {alias}.played_ms >= {ALWAYS_COUNTS_AFTER_MS}))"
     )
+}
+
+/// Whether a `play` row aliased `alias` is a skip, as a SQL boolean
+/// expression: long enough that it could have counted, but
+/// [`counts_as_play_sql`] says it didn't.
+fn is_skip_sql(alias: &str) -> String {
+    let counts = counts_as_play_sql(alias);
+    format!("({alias}.track_ms >= {MIN_TRACK_MS} AND NOT {counts})")
 }
 
 /// An `in_range` CTE: every `play` row started in `[?1, ?2)`, with a
@@ -544,6 +578,58 @@ impl ListeningHistory {
                     play_count: row.get("play_count")?,
                     listening_ms: row.get("listening_ms")?,
                     available: row.get("available")?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The most-skipped recordings in `range` (see the module doc for what a
+    /// skip is), most skips first, ties broken by the most recent skip;
+    /// only those with at least [`MIN_SKIPS`]. Counted plays of the same
+    /// recording neither cancel its skips nor affect the order. Skips of a
+    /// recording that left the library are grouped together by their
+    /// snapshot, as in [`Self::top_recordings`].
+    pub fn most_skipped(&self, range: TimeRange, limit: u32) -> Result<Vec<RecordingSkips>> {
+        let range = range.validate()?;
+        let conn = self.conn.lock().unwrap();
+        // Aggregate on `play` alone, then join the few groups left, with
+        // the linked branch pinned to the covering per-recording index:
+        // same reasoning as per_recording_cte().
+        let is_skip = is_skip_sql("p");
+        let mut statement = conn.prepare(&format!(
+            "WITH skipped AS (
+                SELECT p.recording_id, COUNT(*) AS skips, MAX(p.started_at) AS last_skipped,
+                       NULL AS title, NULL AS title_sort, NULL AS artist
+                FROM play p INDEXED BY idx_play_recording_started_at
+                WHERE p.recording_id IS NOT NULL
+                  AND p.started_at >= ?1 AND p.started_at < ?2 AND {is_skip}
+                GROUP BY p.recording_id
+                HAVING COUNT(*) >= {MIN_SKIPS}
+                UNION ALL
+                SELECT NULL, COUNT(*), MAX(p.started_at), MIN(p.title), p.title_sort,
+                       MIN(p.artist)
+                FROM play p
+                WHERE p.recording_id IS NULL
+                  AND p.started_at >= ?1 AND p.started_at < ?2 AND {is_skip}
+                GROUP BY p.artist_sort, p.album_sort, p.title_sort
+                HAVING COUNT(*) >= {MIN_SKIPS}
+             )
+             SELECT s.recording_id, s.skips,
+                    COALESCE(r.title, s.title) AS title,
+                    COALESCE(r.effective_artist, s.artist) AS artist
+             FROM skipped s LEFT JOIN recording r ON r.id = s.recording_id
+             ORDER BY s.skips DESC, s.last_skipped DESC,
+                      COALESCE(r.title_sort, s.title_sort), s.recording_id
+             LIMIT ?3"
+        ))?;
+        let rows = statement
+            .query_map((range.from_ms, range.to_ms, limit), |row| {
+                Ok(RecordingSkips {
+                    recording_id: row.get("recording_id")?,
+                    title: row.get("title")?,
+                    artist: row.get("artist")?,
+                    skips: row.get("skips")?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
