@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use ishell_core::playlist::{self, PlaylistStore as _, SqlitePlaylistStore};
 
+use crate::history::TimeRange;
 use crate::library::LibraryIndex;
 
 #[derive(uniffi::Error, Debug, PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub enum PlaylistError {
     UnknownRecording,
     DuplicateName,
     PlaylistCheckedOut,
+    InvalidRange,
 }
 
 impl std::fmt::Display for PlaylistError {
@@ -57,6 +59,7 @@ impl std::fmt::Display for PlaylistError {
                 f,
                 "playlist is checked out; use worktreeInsert and commit instead"
             ),
+            PlaylistError::InvalidRange => write!(f, "time range starts after it ends"),
         }
     }
 }
@@ -74,6 +77,7 @@ impl From<playlist::PlaylistError> for PlaylistError {
             playlist::PlaylistError::UnknownRecording => PlaylistError::UnknownRecording,
             playlist::PlaylistError::DuplicateName => PlaylistError::DuplicateName,
             playlist::PlaylistError::PlaylistCheckedOut => PlaylistError::PlaylistCheckedOut,
+            playlist::PlaylistError::InvalidRange => PlaylistError::InvalidRange,
         }
     }
 }
@@ -247,6 +251,34 @@ impl From<playlist::Diff> for Diff {
     }
 }
 
+/// Totals for a range: see `PlaylistStoreHandle::playlistActivity`.
+#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaylistActivity {
+    /// Commits made in range, merges included: never add `merges` to this.
+    pub commits: u32,
+    /// The commits in range that are merges. Always 0 until the core has a
+    /// merge operation.
+    pub merges: u32,
+    /// Playlists created in range, including any deleted since.
+    pub branches: u32,
+    /// Tracks added by the commits in range.
+    pub added: u32,
+    /// Tracks removed by the commits in range.
+    pub removed: u32,
+}
+
+impl From<playlist::PlaylistActivity> for PlaylistActivity {
+    fn from(activity: playlist::PlaylistActivity) -> Self {
+        PlaylistActivity {
+            commits: activity.commits,
+            merges: activity.merges,
+            branches: activity.branches,
+            added: activity.added,
+            removed: activity.removed,
+        }
+    }
+}
+
 /// Opens a playlist store sharing `library`'s connection -- see the module
 /// doc for why this is a separate object/constructor rather than a method
 /// on `LibraryIndex`.
@@ -356,6 +388,16 @@ impl PlaylistStoreHandle {
     pub fn diff(&self, a: PlaylistRef, b: PlaylistRef) -> Result<Diff> {
         Ok(self.inner.diff(a.into(), b.into())?.into())
     }
+
+    /// Totals over every playlist for `range` (`[fromMs, toMs)`, Unix ms
+    /// UTC, like the listening history's queries; `InvalidRange` if it is
+    /// backwards). A commit shared by several playlists counts once, and
+    /// deleting a playlist doesn't change past totals -- except playlists
+    /// deleted before this was recorded (schema 0004), which are missing
+    /// from `branches`. A moved track is neither added nor removed.
+    pub fn playlist_activity(&self, range: TimeRange) -> Result<PlaylistActivity> {
+        Ok(self.inner.playlist_activity(range.into())?.into())
+    }
 }
 
 #[cfg(test)]
@@ -384,6 +426,36 @@ mod tests {
         assert_eq!(
             store.append_to_playlist(attached.id, vec!["any".to_string()]),
             Err(PlaylistError::PlaylistCheckedOut)
+        );
+    }
+
+    #[test]
+    fn playlist_activity_crosses_the_ffi() {
+        let library = open_library(":memory:".to_string()).unwrap();
+        let store = open_playlist_store(library);
+        store
+            .create_playlist("mix".to_string(), PlaylistSource::Empty)
+            .unwrap();
+
+        assert_eq!(
+            store.playlist_activity(TimeRange {
+                from_ms: 0,
+                to_ms: i64::MAX,
+            }),
+            Ok(PlaylistActivity {
+                commits: 1,
+                merges: 0,
+                branches: 1,
+                added: 0,
+                removed: 0,
+            })
+        );
+        assert_eq!(
+            store.playlist_activity(TimeRange {
+                from_ms: 1,
+                to_ms: 0,
+            }),
+            Err(PlaylistError::InvalidRange)
         );
     }
 }

@@ -84,6 +84,17 @@
 //! refused with [`PlaylistError::PlaylistCheckedOut`] (use
 //! `worktree_insert` + `commit` there instead).
 //!
+//! **Activity stats.** [`PlaylistStore::playlist_activity`] totals commits,
+//! merges, created playlists and added/removed tracks over a
+//! [`TimeRange`], for the app's "stats" mode (the listening side of it is in
+//! [`crate::history`]). It reads only what was cached when each commit was
+//! made, never a playlist's items, and it counts what *happened*: deleting a
+//! playlist changes neither its commits nor the fact that it was created.
+//! Two of those facts are only recorded since
+//! `library/migrations/0004_playlist_activity.sql`: playlists deleted before
+//! it are not counted as created, and merges can only exist after it (no
+//! operation in this module makes one yet, so `merges` is 0 today).
+//!
 //! **Out of scope for this module** (left to 1.5/2.0, see `docs/core.md`):
 //! merging between playlists/branches, remotes, and sync. `diff()` reports
 //! differences for display; nothing here reconciles them.
@@ -99,6 +110,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
+use crate::history::TimeRange;
 use crate::normalize;
 use crate::now_unix_ms;
 use crate::ulid;
@@ -135,6 +147,9 @@ pub enum PlaylistError {
     /// commit stale relative to the playlist's head; use `worktree_insert`
     /// followed by `commit` instead (see the module doc).
     PlaylistCheckedOut,
+    /// `playlist_activity` got a [`TimeRange`] whose `from_ms` is after its
+    /// `to_ms`.
+    InvalidRange,
 }
 
 impl fmt::Display for PlaylistError {
@@ -162,6 +177,7 @@ impl fmt::Display for PlaylistError {
                 f,
                 "playlist is checked out in the worktree; use worktree_insert and commit instead"
             ),
+            PlaylistError::InvalidRange => write!(f, "time range starts after it ends"),
         }
     }
 }
@@ -275,6 +291,23 @@ pub struct Diff {
     pub unchanged: u32,
 }
 
+/// What happened to playlists in a range, for
+/// [`PlaylistStore::playlist_activity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaylistActivity {
+    /// Every commit made in range, **merges included** (as `git log` counts
+    /// them), so `merges` is a subset of this: never add the two.
+    pub commits: u32,
+    /// The commits in range that have two parents.
+    pub merges: u32,
+    /// Playlists created in range, including any deleted since.
+    pub branches: u32,
+    /// Sum of [`CommitRow::added`] over the same commits as `commits`.
+    pub added: u32,
+    /// Sum of [`CommitRow::removed`] over the same commits as `commits`.
+    pub removed: u32,
+}
+
 /// The playlist domain's public contract -- see the module doc for why this
 /// exists as a trait rather than inherent methods on
 /// [`SqlitePlaylistStore`].
@@ -343,6 +376,18 @@ pub trait PlaylistStore {
     /// title/artist/album when a side has no `recording_id` -- see the
     /// module doc.
     fn diff(&self, a: PlaylistRef, b: PlaylistRef) -> Result<Diff>;
+    /// Totals over every playlist for `range`, the same half-open
+    /// `[from_ms, to_ms)` in Unix ms UTC as the [`crate::history`] queries:
+    /// for local days, the caller passes the local midnights converted to
+    /// UTC. Errors with [`PlaylistError::InvalidRange`] if it is backwards.
+    ///
+    /// A commit counts once however many playlists share it, and still
+    /// counts after its playlist is deleted. The empty root commit of
+    /// [`PlaylistSource::Empty`] is a commit like any other (it is in
+    /// [`PlaylistStore::log`]), adding and removing nothing; creating a
+    /// playlist from an existing commit makes a branch but no commit. A
+    /// moved track is neither added nor removed.
+    fn playlist_activity(&self, range: TimeRange) -> Result<PlaylistActivity>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -700,6 +745,10 @@ impl PlaylistStore for SqlitePlaylistStore {
              VALUES (?1, ?2, ?3, ?4, ?4)",
             (&playlist_id, name, &head_commit_id, now),
         )?;
+        tx.execute(
+            "INSERT INTO playlist_creation (playlist_id, created_at) VALUES (?1, ?2)",
+            (&playlist_id, now),
+        )?;
 
         if matches!(from, PlaylistSource::Worktree) {
             tx.execute(
@@ -914,6 +963,33 @@ impl PlaylistStore for SqlitePlaylistStore {
         let (anchor_b, items_b) = resolve_ref(&conn, &b)?;
         let same_history = is_same_history(&conn, anchor_a.as_deref(), anchor_b.as_deref())?;
         Ok(diff_items(items_a, items_b, same_history))
+    }
+
+    fn playlist_activity(&self, range: TimeRange) -> Result<PlaylistActivity> {
+        let range = range.validate().map_err(|_| PlaylistError::InvalidRange)?;
+        let conn = self.conn.lock().unwrap();
+        // Two plain scans of small, narrow tables (one row per commit / per
+        // playlist): well under a millisecond at thousands of commits, so
+        // neither has an index on created_at.
+        let activity = conn.query_row(
+            "SELECT COUNT(*), COUNT(merge_parent_commit_id),
+                    COALESCE(SUM(added), 0), COALESCE(SUM(removed), 0),
+                    (SELECT COUNT(*) FROM playlist_creation
+                     WHERE created_at >= ?1 AND created_at < ?2)
+             FROM playlist_commit
+             WHERE created_at >= ?1 AND created_at < ?2",
+            (range.from_ms, range.to_ms),
+            |row| {
+                Ok(PlaylistActivity {
+                    commits: row.get(0)?,
+                    merges: row.get(1)?,
+                    added: row.get(2)?,
+                    removed: row.get(3)?,
+                    branches: row.get(4)?,
+                })
+            },
+        )?;
+        Ok(activity)
     }
 }
 

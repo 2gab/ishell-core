@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::library::{Library, ScanId, ScannedTrack, SourceDescriptor, SourceKind};
+use crate::playlist::{PlaylistStore as _, SqlitePlaylistStore};
 
 const MIN: i64 = 60_000;
 /// 2026-03-11T00:00:00Z.
@@ -1360,6 +1361,28 @@ fn load_100k_plays_stats_queries_under_50ms() {
         .execute_batch("COMMIT")
         .unwrap();
 
+    // 2k playlist commits over the same two years, 100 of them merges, plus
+    // 200 playlists. Only the rows playlist_activity reads: it never touches
+    // the operations or item lists.
+    lib.shared_connection()
+        .lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1999)
+             INSERT INTO playlist_commit
+                (id, parent_commit_id, message, created_at, added, removed,
+                 merge_parent_commit_id)
+             SELECT printf('commit-%022d', i),
+                    CASE WHEN i > 0 THEN printf('commit-%022d', i - 1) END,
+                    'a commit message of ordinary length', {start} + i * 31550000, 3, 1,
+                    CASE WHEN i % 20 = 19 THEN printf('commit-%022d', i - 2) END
+             FROM n;
+             INSERT INTO playlist_creation (playlist_id, created_at)
+             SELECT id, created_at FROM playlist_commit WHERE rowid % 10 = 0;"
+        ))
+        .unwrap();
+    let playlists = SqlitePlaylistStore::new(lib.shared_connection());
+
     let year = range(MAR_11 - 365 * DAY, MAR_11);
     let budget = Duration::from_millis(50);
     let timed = |name: &str, run: &mut dyn FnMut()| {
@@ -1433,6 +1456,23 @@ fn load_100k_plays_stats_queries_under_50ms() {
     timed("listening_streak", &mut || {
         history.listening_streak(MAR_11, -180).unwrap();
     });
+    timed("most_skipped(all)", &mut || {
+        assert_eq!(history.most_skipped(TimeRange::ALL, 50).unwrap().len(), 50);
+    });
+    timed("most_skipped(year)", &mut || {
+        history.most_skipped(year, 50).unwrap();
+    });
+    timed("most_skipped(week)", &mut || {
+        history.most_skipped(week, 50).unwrap();
+    });
+    timed("playlist_activity(all)", &mut || {
+        let all = playlists.playlist_activity(TimeRange::ALL).unwrap();
+        assert_eq!((all.commits, all.merges, all.branches), (2_000, 100, 200));
+        assert_eq!((all.added, all.removed), (6_000, 2_000));
+    });
+    timed("playlist_activity(week)", &mut || {
+        playlists.playlist_activity(week).unwrap();
+    });
     timed("recent_plays", &mut || {
         history.recent_plays(50).unwrap();
     });
@@ -1441,9 +1481,226 @@ fn load_100k_plays_stats_queries_under_50ms() {
     });
     assert_eq!(history.play_count(TimeRange::ALL).unwrap(), 80_000);
 
+    // Worst case, not a normal library: every recording has left it, so all
+    // the skips are grouped by their snapshot's text, which has to be sorted.
+    // Held to the 50 ms of the top_* queries rather than to 20.
+    let budget = Duration::from_millis(50);
+    lib.shared_connection()
+        .lock()
+        .unwrap()
+        .execute("UPDATE play SET recording_id = NULL", [])
+        .unwrap();
+    history.most_skipped(TimeRange::ALL, 50).unwrap();
+    let started = Instant::now();
+    let orphaned = history.most_skipped(TimeRange::ALL, 50).unwrap();
+    let elapsed = started.elapsed();
+    println!("most_skipped(all, every play orphaned): {elapsed:?}");
+    assert_eq!(orphaned.len(), 50);
+    if !cfg!(debug_assertions) {
+        assert!(elapsed < budget, "orphaned most_skipped took {elapsed:?}");
+    }
+
+    drop(playlists);
     drop(history);
     drop(lib);
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
     }
+}
+
+// --- most_skipped -----------------------------------------------------------
+
+/// A 10-second skip of a 4-minute track.
+fn skip(recording_id: &str, started_at: i64) -> PlayRecord {
+    play(recording_id, started_at, 10_000, 4 * MIN)
+}
+
+fn skips(history: &ListeningHistory, range: TimeRange, limit: u32) -> Vec<(String, u32)> {
+    history
+        .most_skipped(range, limit)
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.title, row.skips))
+        .collect()
+}
+
+fn record_all(history: &ListeningHistory, plays: impl IntoIterator<Item = PlayRecord>) {
+    for play in plays {
+        history.record_play(play).unwrap();
+    }
+}
+
+#[test]
+fn counted_plays_are_not_skips_and_two_skips_are_the_minimum() {
+    let (_lib, history, one, two, three) = setup();
+    assert_eq!(history.most_skipped(TimeRange::ALL, 10).unwrap(), vec![]);
+
+    record_all(
+        &history,
+        [
+            // Two real skips among counted plays.
+            skip(&one, MAR_11),
+            full(&one, MAR_11 + HOUR),
+            skip(&one, MAR_11 + 2 * HOUR),
+            // Moved on early, but after half the track: both count.
+            play(&two, MAR_11, 2 * MIN, 4 * MIN),
+            play(&two, MAR_11 + HOUR, 2 * MIN, 4 * MIN),
+            // A single skip.
+            skip(&three, MAR_11),
+        ],
+    );
+    assert_eq!(
+        history.most_skipped(TimeRange::ALL, 10).unwrap(),
+        vec![RecordingSkips {
+            recording_id: Some(one),
+            title: "One".to_string(),
+            artist: "Artist A".to_string(),
+            skips: 2,
+        }]
+    );
+
+    // The minimum applies to the skips inside the range.
+    assert_eq!(skips(&history, range(MAR_11, MAR_11 + 2 * HOUR), 10), []);
+    assert_eq!(
+        history.most_skipped(range(1, 0), 10),
+        Err(HistoryError::InvalidRange)
+    );
+}
+
+#[test]
+fn tracks_under_30_seconds_are_never_skips() {
+    let (_lib, history, one, two, _) = setup();
+    for i in 0..3 {
+        record_all(
+            &history,
+            [
+                play(&one, MAR_11 + i * HOUR, 1_000, MIN_TRACK_MS - 1),
+                play(&two, MAR_11 + i * HOUR, 1_000, MIN_TRACK_MS),
+            ],
+        );
+    }
+    assert_eq!(
+        skips(&history, TimeRange::ALL, 10),
+        [("Two".to_string(), 3)]
+    );
+}
+
+#[test]
+fn stopping_or_failing_early_in_a_track_is_not_a_skip() {
+    let (_lib, history, one, two, three) = setup();
+    for i in 0..3 {
+        let at = MAR_11 + i * HOUR;
+        record_all(
+            &history,
+            [
+                // The user stopped the player, or the queue ended.
+                PlayRecord {
+                    end_reason: EndReason::Stopped,
+                    ..skip(&one, at)
+                },
+                PlayRecord {
+                    end_reason: EndReason::Error,
+                    ..skip(&two, at)
+                },
+            ],
+        );
+    }
+    assert_eq!(history.most_skipped(TimeRange::ALL, 10).unwrap(), vec![]);
+
+    // They don't top up a single real skip to the minimum, nor add to the
+    // count of a recording that is listed.
+    record_all(
+        &history,
+        [
+            skip(&one, MAR_11 + 4 * HOUR),
+            skip(&three, MAR_11),
+            skip(&three, MAR_11 + HOUR),
+            PlayRecord {
+                end_reason: EndReason::Stopped,
+                ..skip(&three, MAR_11 + 2 * HOUR)
+            },
+            PlayRecord {
+                end_reason: EndReason::Error,
+                ..skip(&three, MAR_11 + 3 * HOUR)
+            },
+        ],
+    );
+    assert_eq!(
+        skips(&history, TimeRange::ALL, 10),
+        [("Three".to_string(), 2)]
+    );
+}
+
+#[test]
+fn most_skipped_orders_by_skips_then_most_recent_and_honours_the_limit() {
+    let (_lib, history, one, two, three) = setup();
+    record_all(
+        &history,
+        [
+            // Two and One tie on 2 skips; One's last skip is later, even
+            // though Two has a later counted play.
+            skip(&one, MAR_11),
+            skip(&one, MAR_11 + 5 * HOUR),
+            skip(&two, MAR_11 + HOUR),
+            skip(&two, MAR_11 + 4 * HOUR),
+            full(&two, MAR_11 + 6 * HOUR),
+            skip(&three, MAR_11),
+            skip(&three, MAR_11 + HOUR),
+            skip(&three, MAR_11 + 2 * HOUR),
+        ],
+    );
+    let expected = [
+        ("Three".to_string(), 3),
+        ("One".to_string(), 2),
+        ("Two".to_string(), 2),
+    ];
+    assert_eq!(skips(&history, TimeRange::ALL, 10), expected);
+    assert_eq!(skips(&history, TimeRange::ALL, 2), expected[..2]);
+    assert_eq!(skips(&history, TimeRange::ALL, 0), []);
+}
+
+#[test]
+fn skips_of_a_removed_recording_are_listed_by_their_snapshot() {
+    let (lib, history, one, two, three) = setup();
+    record_all(
+        &history,
+        [
+            skip(&one, MAR_11),
+            skip(&one, MAR_11 + HOUR),
+            skip(&one, MAR_11 + 2 * HOUR),
+            // A different orphaned track: never lumped together with One.
+            skip(&two, MAR_11),
+            skip(&three, MAR_11),
+            skip(&three, MAR_11 + HOUR),
+        ],
+    );
+    // Only Three's file is left.
+    scan(
+        &lib,
+        "primary",
+        vec![scanned(
+            "content://b1",
+            "Three",
+            "Artist B",
+            "Beta",
+            4 * MIN,
+        )],
+    );
+    assert_eq!(
+        history.most_skipped(TimeRange::ALL, 10).unwrap(),
+        vec![
+            RecordingSkips {
+                recording_id: None,
+                title: "One".to_string(),
+                artist: "Artist A".to_string(),
+                skips: 3,
+            },
+            RecordingSkips {
+                recording_id: Some(three),
+                title: "Three".to_string(),
+                artist: "Artist B".to_string(),
+                skips: 2,
+            },
+        ]
+    );
 }
