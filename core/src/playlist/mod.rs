@@ -75,6 +75,12 @@
 //! the new playlist at the existing base commit without creating a new
 //! one at all).
 //!
+//! [`PlaylistStore::detach`] gets there on purpose, like `git checkout
+//! --detach`: it only forgets which playlist is checked out. The items, the
+//! base commit and any uncommitted change stay, so nothing is lost and a
+//! later `create_playlist` from the worktree still shares the old
+//! playlist's history.
+//!
 //! [`PlaylistStore::append_to_playlist`] is the one way to change a
 //! playlist's history **without** going through the worktree: it builds a
 //! commit straight on top of the playlist's head (pure inserts at the end)
@@ -367,6 +373,16 @@ pub trait PlaylistStore {
     /// changes -- there is no `force` override for this one; commit or
     /// discard first.
     fn checkout_commit(&self, commit_id: &str) -> Result<()>;
+    /// Unlinks the worktree from the checked-out playlist, like `git
+    /// checkout --detach`: items (and their `item_id`s), base commit and
+    /// uncommitted changes all stay as they are, and the playlist itself is
+    /// not touched. Since nothing is discarded, a dirty worktree is fine and
+    /// there is no `force`. Does nothing if no playlist is checked out.
+    ///
+    /// Uncommitted changes can then only be committed to a new playlist
+    /// ([`PlaylistStore::create_playlist`] with `PlaylistSource::Worktree`);
+    /// checking the old one out again means discarding them.
+    fn detach(&self) -> Result<()>;
     /// `playlist_id`'s commits, newest first.
     fn log(&self, playlist_id: &str) -> Result<Vec<CommitRow>>;
     /// Diffs two points in history. When `a` and `b` share an ancestor
@@ -904,6 +920,15 @@ impl PlaylistStore for SqlitePlaylistStore {
         )?;
 
         tx.commit()?;
+        Ok(())
+    }
+
+    fn detach(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE worktree SET checked_out_playlist_id = NULL WHERE id = 1",
+            [],
+        )?;
         Ok(())
     }
 
