@@ -835,6 +835,249 @@ fn delete_playlist_detaches_it_from_the_worktree() {
     ));
 }
 
+/// A library of four invented tracks and a clean, checked-out playlist
+/// ("estrada") holding the first three. Returns every recording id.
+fn store_with_checked_out_playlist() -> (Library, SqlitePlaylistStore, PlaylistRow, Vec<String>) {
+    let (lib, store) = store();
+    let ids = seed_library(
+        &lib,
+        &[
+            ("Farol", "Banda Inventada", "Maré", 100_000),
+            ("Neblina", "Banda Inventada", "Maré", 110_000),
+            ("Cais", "Banda Inventada", "Maré", 120_000),
+            ("Vento", "Banda Inventada", "Maré", 130_000),
+        ],
+    );
+    store.worktree_replace(ids[..3].to_vec()).unwrap();
+    let playlist = store
+        .create_playlist("estrada", PlaylistSource::Worktree)
+        .unwrap();
+    (lib, store, playlist, ids)
+}
+
+/// Inserts "Vento", removes "Neblina" and moves "Cais" to the start:
+/// Cais, Farol, Vento.
+fn edit_worktree(store: &SqlitePlaylistStore, ids: &[String]) {
+    let items = store.worktree().unwrap().items;
+    let cais = item_id_of(&items, "Cais");
+    store
+        .worktree_insert(Some(cais.clone()), vec![ids[3].clone()])
+        .unwrap();
+    store
+        .worktree_remove(&item_id_of(&items, "Neblina"))
+        .unwrap();
+    store.worktree_move(&cais, None).unwrap();
+}
+
+fn base_commit_id(lib: &Library) -> Option<String> {
+    let conn = lib.shared_connection();
+    let guard = conn.lock().unwrap();
+    base_state(&guard).unwrap().0
+}
+
+/// [`db_snapshot`] without the `worktree` row, the only one `detach` writes.
+fn db_snapshot_but_worktree_row(lib: &Library) -> Vec<String> {
+    db_snapshot(lib)
+        .into_iter()
+        .filter(|row| !row.starts_with("worktree: "))
+        .collect()
+}
+
+#[test]
+fn detach_from_a_clean_playlist_keeps_items_and_base() {
+    let (lib, store, playlist, _) = store_with_checked_out_playlist();
+    let before = store.worktree().unwrap();
+    assert_eq!(before.checked_out, Some(playlist));
+    let base = base_commit_id(&lib);
+    assert!(base.is_some());
+
+    store.detach().unwrap();
+
+    let expected = Worktree {
+        checked_out: None,
+        ..before
+    };
+    assert!(!expected.dirty);
+    assert_eq!(store.worktree().unwrap(), expected);
+    assert_eq!(base_commit_id(&lib), base);
+}
+
+#[test]
+fn detach_from_a_dirty_playlist_keeps_uncommitted_changes_and_the_playlist() {
+    let (lib, store, playlist, ids) = store_with_checked_out_playlist();
+    edit_worktree(&store, &ids);
+    let before = store.worktree().unwrap();
+    assert!(before.dirty);
+    let base = base_commit_id(&lib);
+    let log = store.log(&playlist.id).unwrap();
+    let activity = store.playlist_activity(TimeRange::ALL).unwrap();
+    let rows = db_snapshot_but_worktree_row(&lib);
+
+    store.detach().unwrap();
+
+    let after = store.worktree().unwrap();
+    assert_eq!(titles(&after.items), vec!["Cais", "Farol", "Vento"]);
+    assert_eq!(
+        after,
+        Worktree {
+            checked_out: None,
+            ..before
+        }
+    );
+    assert_eq!(base_commit_id(&lib), base);
+    // Head, updated_at, commits and pending ops: not one other row changed.
+    assert_eq!(db_snapshot_but_worktree_row(&lib), rows);
+    assert_eq!(store.playlists().unwrap(), vec![playlist.clone()]);
+    assert_eq!(store.log(&playlist.id).unwrap(), log);
+    assert_eq!(store.playlist_activity(TimeRange::ALL).unwrap(), activity);
+}
+
+#[test]
+fn detach_when_already_detached_changes_nothing() {
+    // Never had a playlist.
+    let (lib, fresh) = store();
+    let before = db_snapshot(&lib);
+    fresh.detach().unwrap();
+    assert_eq!(db_snapshot(&lib), before);
+
+    // Detached by checkout_commit, then by detach itself.
+    let (lib, store, playlist, _) = store_with_checked_out_playlist();
+    let head = store.log(&playlist.id).unwrap()[0].id.clone();
+    store.checkout_commit(&head).unwrap();
+    let before = db_snapshot(&lib);
+    store.detach().unwrap();
+    store.detach().unwrap();
+    assert_eq!(db_snapshot(&lib), before);
+}
+
+#[test]
+fn commit_after_detach_errors_without_losing_the_queue() {
+    let (lib, store, _, ids) = store_with_checked_out_playlist();
+    edit_worktree(&store, &ids);
+    store.detach().unwrap();
+
+    let before = db_snapshot(&lib);
+    assert!(matches!(
+        store.commit(""),
+        Err(PlaylistError::DetachedWorktree)
+    ));
+    assert_eq!(db_snapshot(&lib), before);
+}
+
+#[test]
+fn create_playlist_after_a_dirty_detach_branches_from_the_old_base() {
+    let (lib, store, old, ids) = store_with_checked_out_playlist();
+    edit_worktree(&store, &ids);
+    store.detach().unwrap();
+
+    let new = store
+        .create_playlist("serra", PlaylistSource::Worktree)
+        .unwrap();
+
+    let old_log = store.log(&old.id).unwrap();
+    let new_log = store.log(&new.id).unwrap();
+    assert_eq!(old_log.len(), 1);
+    assert_eq!(new_log.len(), 2);
+    assert_eq!(new_log[1], old_log[0]);
+    assert_eq!((new_log[0].added, new_log[0].removed), (1, 1));
+    assert_eq!(base_commit_id(&lib).as_ref(), Some(&new_log[0].id));
+    let wt = store.worktree().unwrap();
+    assert!(!wt.dirty);
+    assert_eq!(wt.checked_out, Some(new));
+    assert!(store.playlists().unwrap().contains(&old));
+}
+
+#[test]
+fn create_playlist_after_a_clean_detach_reuses_the_base_commit() {
+    let (_lib, store, old, _) = store_with_checked_out_playlist();
+    store.detach().unwrap();
+
+    let new = store
+        .create_playlist("serra", PlaylistSource::Worktree)
+        .unwrap();
+    assert_eq!(store.log(&new.id).unwrap(), store.log(&old.id).unwrap());
+}
+
+#[test]
+fn checkout_after_a_dirty_detach_still_needs_force() {
+    let (lib, store, playlist, ids) = store_with_checked_out_playlist();
+    edit_worktree(&store, &ids);
+    store.detach().unwrap();
+
+    let before = db_snapshot(&lib);
+    assert!(matches!(
+        store.checkout(&playlist.id, false),
+        Err(PlaylistError::DirtyWorktree)
+    ));
+    assert_eq!(db_snapshot(&lib), before);
+
+    store.checkout(&playlist.id, true).unwrap();
+    let wt = store.worktree().unwrap();
+    assert_eq!(wt.checked_out, Some(playlist));
+    assert!(!wt.dirty);
+    assert_eq!(titles(&wt.items), vec!["Farol", "Neblina", "Cais"]);
+}
+
+#[test]
+fn append_to_the_detached_playlist_leaves_the_queue_alone() {
+    let (lib, store, playlist, ids) = store_with_checked_out_playlist();
+    store.detach().unwrap();
+    let queue = store.worktree().unwrap();
+    let base = base_commit_id(&lib);
+
+    let commit = store
+        .append_to_playlist(&playlist.id, vec![ids[3].clone()])
+        .unwrap();
+
+    assert_eq!(store.log(&playlist.id).unwrap()[0], commit);
+    assert_eq!(store.worktree().unwrap(), queue);
+    assert_eq!(base_commit_id(&lib), base);
+}
+
+/// What the app does when a library track is tapped.
+#[test]
+fn replacing_the_queue_after_detach_leaves_the_playlist_intact() {
+    let (_lib, store, playlist, ids) = store_with_checked_out_playlist();
+    let log = store.log(&playlist.id).unwrap();
+
+    store.detach().unwrap();
+    store.worktree_replace(vec![ids[3].clone()]).unwrap();
+
+    let wt = store.worktree().unwrap();
+    assert!(wt.checked_out.is_none());
+    assert_eq!(titles(&wt.items), vec!["Vento"]);
+    assert_eq!(store.playlists().unwrap(), vec![playlist.clone()]);
+    assert_eq!(store.log(&playlist.id).unwrap(), log);
+}
+
+#[test]
+fn detach_leaves_the_worktree_as_deleting_the_playlist_would() {
+    let (lib, store, playlist, ids) = store_with_checked_out_playlist();
+    edit_worktree(&store, &ids);
+    let worktree_rows = || -> Vec<String> {
+        db_snapshot(&lib)
+            .into_iter()
+            .filter(|row| row.starts_with("worktree"))
+            .collect()
+    };
+
+    store.detach().unwrap();
+    let detached = worktree_rows();
+
+    // Re-attach by hand, keeping the edits, to compare the same queue.
+    lib.shared_connection()
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE worktree SET checked_out_playlist_id = ?1 WHERE id = 1",
+            [&playlist.id],
+        )
+        .unwrap();
+    assert_ne!(worktree_rows(), detached);
+    store.delete_playlist(&playlist.id).unwrap();
+    assert_eq!(worktree_rows(), detached);
+}
+
 #[test]
 fn migration_0002_applies_cleanly_over_an_0001_database_with_existing_data() {
     let db_path = std::env::temp_dir().join(format!(
