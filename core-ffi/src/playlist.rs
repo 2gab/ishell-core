@@ -376,6 +376,17 @@ impl PlaylistStoreHandle {
         Ok(())
     }
 
+    /// Unlinks the worktree from the checked-out playlist, like `git
+    /// checkout --detach`: the items (same `item_id`s), the base commit and
+    /// any uncommitted change stay, and the playlist is not touched. Works
+    /// on a dirty worktree, since nothing is discarded, and does nothing if
+    /// no playlist is checked out. To save the queue afterwards, use
+    /// `create_playlist` from `Worktree`.
+    pub fn detach(&self) -> Result<()> {
+        self.inner.detach()?;
+        Ok(())
+    }
+
     pub fn log(&self, playlist_id: String) -> Result<Vec<CommitRow>> {
         Ok(self
             .inner
@@ -427,6 +438,28 @@ mod tests {
             store.append_to_playlist(attached.id, vec!["any".to_string()]),
             Err(PlaylistError::PlaylistCheckedOut)
         );
+    }
+
+    #[test]
+    fn detach_crosses_the_ffi() {
+        let library = open_library(":memory:".to_string()).unwrap();
+        let store = open_playlist_store(library);
+        let playlist = store
+            .create_playlist("estrada".to_string(), PlaylistSource::Worktree)
+            .unwrap();
+        assert_eq!(
+            store.worktree().unwrap().checked_out,
+            Some(playlist.clone())
+        );
+
+        assert_eq!(store.detach(), Ok(()));
+        assert_eq!(store.worktree().unwrap().checked_out, None);
+        assert_eq!(store.playlists().unwrap(), vec![playlist]);
+        assert_eq!(
+            store.commit(String::new()),
+            Err(PlaylistError::DetachedWorktree)
+        );
+        assert_eq!(store.detach(), Ok(()));
     }
 
     #[test]
