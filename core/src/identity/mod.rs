@@ -12,6 +12,8 @@
 //! The rows that point to an identity always have the same `recording_id` as
 //! the identity itself, or none, like it.
 
+mod traits;
+
 #[cfg(test)]
 mod tests;
 
@@ -19,6 +21,7 @@ use rusqlite::{Connection, OptionalExtension, Params};
 
 use crate::library::PREFERRED_LOCATION_ORDER_BY;
 use crate::ulid;
+pub(crate) use traits::{Change, Traits, clean_id};
 
 /// Everything an identity keeps, in the order of [`COLUMNS`], for the
 /// recordings `r` that a `WHERE` appended to it selects.

@@ -33,7 +33,7 @@
 
 mod migrations;
 
-use crate::identity;
+use crate::identity::{self, Change, Traits, clean_id};
 use crate::normalize;
 use crate::ulid;
 
@@ -140,6 +140,9 @@ pub struct ScanId {
 struct ScanCounters {
     added: u32,
     updated: u32,
+    /// Recordings replaced by another at the same uri; the others are only
+    /// known at the end.
+    removed: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,7 +420,7 @@ impl Library {
         Ok(ScanSummary {
             added: counters.added,
             updated: counters.updated,
-            removed,
+            removed: counters.removed + removed,
             relinked,
         })
     }
@@ -636,6 +639,44 @@ fn upsert_one(
     let album_artist_sort = track.album_artist.as_deref().map(normalize::sort_key);
     let artist = effective_artist(&track.album_artist, &track.artist);
     let artist_key_sort = normalize::sort_key(&artist);
+    let mbid = clean_id(track.mbid.as_deref());
+
+    let existing_location = match existing_location {
+        Some((recording_id, size, mtime)) if size != track.size || mtime != track.mtime => {
+            let known = tx.query_row(
+                "SELECT * FROM recording WHERE id = ?1",
+                [&recording_id],
+                Traits::from_row,
+            )?;
+            // Whatever comes next, this is the last that is known of it.
+            identity::refresh(tx, "SELECT ?1", [&recording_id])?;
+            match known.change_to(&Traits::of_file(track)) {
+                Change::SameTrack => Some((recording_id, size, mtime)),
+                Change::Unreadable => {
+                    // It stays as it was, size and date included, so that
+                    // the next scan reads it again.
+                    tx.execute(
+                        "UPDATE location SET last_seen_scan = ?1 WHERE source_id = ?2 AND uri = ?3",
+                        (scan.scan_seq, &scan.source_id, &track.uri),
+                    )?;
+                    return Ok(());
+                }
+                Change::OtherTrack => {
+                    tx.execute(
+                        "DELETE FROM location WHERE source_id = ?1 AND uri = ?2",
+                        (&scan.source_id, &track.uri),
+                    )?;
+                    counters.removed += tx.execute(
+                        "DELETE FROM recording WHERE id = ?1
+                         AND id NOT IN (SELECT recording_id FROM location)",
+                        [&recording_id],
+                    )? as u32;
+                    None
+                }
+            }
+        }
+        unchanged => unchanged,
+    };
 
     match existing_location {
         Some((_, size, mtime)) if size == track.size && mtime == track.mtime => {
@@ -695,7 +736,7 @@ fn upsert_one(
                     track.track_no,
                     track.disc_no,
                     duration_ms,
-                    &track.mbid,
+                    &mbid,
                 )?,
                 _ => None,
             };
@@ -704,7 +745,11 @@ fn upsert_one(
                 // Same normalized metadata as a recording from a different
                 // source: attach this location to it rather than inserting a
                 // duplicate. Metadata is left as-is — it already matches by
-                // construction of the dedup query.
+                // construction of the dedup query. An MBID may be new.
+                tx.execute(
+                    "UPDATE recording SET mbid = COALESCE(mbid, ?1) WHERE id = ?2",
+                    (&mbid, &recording_id),
+                )?;
                 recording_id
             } else {
                 let recording_id = ulid::new_ulid();
@@ -737,7 +782,7 @@ fn upsert_one(
                         track.codec,
                         track.bitrate,
                         track.sample_rate,
-                        track.mbid,
+                        mbid,
                         now,
                     ],
                 )?;
@@ -763,6 +808,7 @@ fn upsert_one(
     Ok(())
 }
 
+/// Not every scanner reads the MBID, so a missing one doesn't erase it.
 #[allow(clippy::too_many_arguments)]
 fn update_recording_metadata(
     tx: &rusqlite::Transaction<'_>,
@@ -781,8 +827,8 @@ fn update_recording_metadata(
             title = ?1, title_sort = ?2, artist = ?3, artist_sort = ?4, album = ?5, album_sort = ?6,
             album_artist = ?7, album_artist_sort = ?8, effective_artist = ?9, effective_artist_sort = ?10,
             track_no = ?11, disc_no = ?12, year = ?13, duration_ms = ?14, codec = ?15, bitrate = ?16,
-            sample_rate = ?17, updated_at = ?18
-         WHERE id = ?19",
+            sample_rate = ?17, mbid = COALESCE(?18, mbid), updated_at = ?19
+         WHERE id = ?20",
         rusqlite::params![
             track.title,
             title_sort,
@@ -801,6 +847,7 @@ fn update_recording_metadata(
             track.codec,
             track.bitrate,
             track.sample_rate,
+            clean_id(track.mbid.as_deref()),
             now,
             recording_id,
         ],

@@ -190,3 +190,158 @@ fn deleting_the_history_leaves_no_trace_of_it() {
     assert_eq!(bench.count(left), 1, "the playlist still needs it");
     assert_eq!(bench.count("SELECT COUNT(*) FROM track_identity"), 1);
 }
+
+// --- the same uri, another content --------------------------------------------------
+
+/// Another track, at whatever uri.
+fn neblina(uri: &str) -> ScannedTrack {
+    ScannedTrack {
+        title: "Neblina".to_string(),
+        artist: Some("Banda Norte".to_string()),
+        album: Some("Serra".to_string()),
+        duration_ms: Some(310_000),
+        size: Some(5_000),
+        mtime: Some(7),
+        ..farol(uri)
+    }
+}
+
+#[test]
+fn a_reused_uri_never_makes_an_item_play_other_music() {
+    let bench = Bench::new();
+    let phone =
+        |files: &[ScannedTrack]| bench.scan_source(SourceKind::MediaStore, "external", files);
+    phone(&[farol("content://media/57")]);
+    bench.queue(&["content://media/57"]);
+    bench.play("content://media/57");
+
+    let summary = phone(&[neblina("content://media/57")]);
+    assert_eq!((summary.added, summary.updated, summary.removed), (1, 0, 1));
+    assert!(!bench.items()[0].available);
+    let id = bench.at("content://media/57");
+    assert_eq!(bench.lib.track(&id).unwrap().unwrap().title, "Neblina");
+    assert_eq!(bench.history.recording_stats(&id).unwrap().play_count, 0);
+}
+
+#[test]
+fn a_reused_uri_in_one_source_leaves_the_other_alone() {
+    let bench = Bench::new();
+    bench.scan_source(
+        SourceKind::MediaStore,
+        "external",
+        &[farol("content://media/57")],
+    );
+    bench.scan(&[farol("/music/a.flac")]);
+    bench.queue(&["/music/a.flac"]);
+    let summary = bench.scan_source(
+        SourceKind::MediaStore,
+        "external",
+        &[neblina("content://media/57")],
+    );
+    assert_eq!((summary.added, summary.removed), (1, 0));
+    assert!(bench.items()[0].available);
+    assert_ne!(bench.at("/music/a.flac"), bench.at("content://media/57"));
+}
+
+#[test]
+fn what_counts_as_the_same_track_after_a_change() {
+    let kept = |before: ScannedTrack, change: &dyn Fn(&mut ScannedTrack)| {
+        let bench = Bench::new();
+        let mut after = before.clone();
+        bench.scan(&[before]);
+        let id = bench.at("/music/a.flac");
+        after.mtime = Some(2);
+        change(&mut after);
+        bench.scan(&[after]);
+        bench.at("/music/a.flac") == id
+    };
+    let a = || farol("/music/a.flac");
+    let text = |text: &str| Some(text.to_string());
+
+    assert!(kept(a(), &|_| {}));
+    assert!(kept(a(), &|t| t.title = "Farol Antigo".into()));
+    assert!(kept(a(), &|t| t.artist = text("Lia P.")));
+    assert!(kept(a(), &|t| (t.album, t.track_no) = (text("Outro"), Some(9))));
+    assert!(kept(a(), &|t| t.duration_ms = Some(201_900)));
+
+    // The next in the same album, with the same length.
+    assert!(!kept(a(), &|t| (t.title, t.track_no) = ("Cais".into(), Some(4))));
+    assert!(!kept(a(), &|t| t.duration_ms = Some(203_000)));
+    assert!(!kept(a(), &|t| (t.title, t.artist) =
+        ("Cais".into(), text("Outra"))));
+
+    // With an MBID the rest doesn't matter.
+    let mut with_mbid = a();
+    with_mbid.mbid = text("mb-1");
+    assert!(kept(with_mbid, &|t| {
+        (t.title, t.artist, t.mbid) = ("Cais".into(), text("Outra"), text(" MB-1 "));
+    }));
+
+    // Tags for a file that had none.
+    let mut untagged = a();
+    (untagged.title, untagged.artist, untagged.album) = ("unknown title".into(), None, None);
+    let tag = |t: &mut ScannedTrack| (t.title, t.artist) = ("Farol".into(), text("Lia Prado"));
+    assert!(kept(untagged.clone(), &tag));
+    assert!(!kept(untagged, &|t| {
+        tag(t);
+        t.duration_ms = Some(90_000);
+    }));
+}
+
+#[test]
+fn a_file_that_can_not_be_read_now_keeps_what_was_known() {
+    let bench = Bench::new();
+    bench.scan(&[farol("/music/a.flac")]);
+    bench.queue(&["/music/a.flac"]);
+    let unread = ScannedTrack {
+        uri: "/music/a.flac".to_string(),
+        title: "unknown title".to_string(),
+        size: Some(1),
+        mtime: Some(2),
+        ..ScannedTrack::default()
+    };
+    let summary = bench.scan(&[unread]);
+    assert_eq!((summary.updated, summary.removed), (0, 0));
+    assert!(bench.items()[0].available);
+    let id = bench.at("/music/a.flac");
+    assert_eq!(bench.lib.track(&id).unwrap().unwrap().title, "Farol");
+    let location = &bench.lib.locations(&id).unwrap()[0];
+    assert_eq!(
+        location.mtime,
+        Some(1),
+        "so that the next scan reads it again"
+    );
+}
+
+#[test]
+fn an_mbid_that_comes_later_is_stored_and_stays() {
+    let bench = Bench::new();
+    bench.scan(&[farol("/music/a.flac")]);
+    let id = bench.at("/music/a.flac");
+    let mbid = || bench.lib.track(&id).unwrap().unwrap().mbid;
+    let mut tagged = farol("/music/a.flac");
+    (tagged.mbid, tagged.mtime) = (Some("MB-1".to_string()), Some(2));
+    bench.scan(&[tagged]);
+    assert_eq!(mbid().as_deref(), Some("mb-1"));
+
+    // A scanner that doesn't read it.
+    let mut again = farol("/music/a.flac");
+    again.mtime = Some(3);
+    bench.scan(&[again]);
+    assert_eq!(mbid().as_deref(), Some("mb-1"));
+}
+
+#[test]
+fn an_mbid_from_a_second_source_is_stored() {
+    let bench = Bench::new();
+    bench.scan(&[farol("/music/a.flac")]);
+    let mut tagged = farol("content://media/57");
+    tagged.mbid = Some("mb-1".to_string());
+    bench.scan_source(SourceKind::MediaStore, "external", &[tagged]);
+    let id = bench.at("/music/a.flac");
+    assert_eq!(id, bench.at("content://media/57"));
+    assert_eq!(
+        bench.lib.track(&id).unwrap().unwrap().mbid.as_deref(),
+        Some("mb-1")
+    );
+}
