@@ -7,7 +7,7 @@
 //! no `uniffi` — so the desktop TUI can depend on it directly later; the
 //! `uniffi` wrapper lives in `core-ffi`.
 //!
-//! Identity note (see `docs/adr/0002-identity-vs-sources.md`): a
+//! Identity note (see `ishell-android`'s `docs/adr/0002-identity-vs-sources.md`): a
 //! [`Recording`]'s `id` is a ULID generated locally the first time this
 //! device sees it, and never leaves the device. This module does not yet
 //! implement the fingerprint/MBID resolution described in `docs/core.md`
@@ -381,7 +381,7 @@ impl Library {
 
         // Now that this scan has settled which recordings exist, see if
         // any playlist item orphaned by an earlier scan (its recording
-        // gone, see docs/adr/0002-identity-vs-sources.md) matches one that
+        // gone, see docs/adr/0002-track-identity.md) matches one that
         // just (re)appeared -- see crate::playlist::relink_orphaned_items.
         let relinked = crate::playlist::relink_orphaned_items(&tx)?;
         // Same for listening history: plays orphaned by an earlier scan
