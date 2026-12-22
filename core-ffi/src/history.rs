@@ -521,6 +521,9 @@ mod tests {
                     size: None,
                     mtime: None,
                     mbid: None,
+                    path: None,
+                    audio_hash: None,
+                    genres: None,
                 }],
             )
             .unwrap();

@@ -136,6 +136,8 @@ pub struct ItemRow {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub duration_ms: Option<i64>,
+    /// For `LibraryIndex.relinkCandidates` and `relink`.
+    pub identity_id: Option<String>,
     pub available: bool,
 }
 
@@ -148,6 +150,7 @@ impl From<playlist::ItemRow> for ItemRow {
             artist: row.artist,
             album: row.album,
             duration_ms: row.duration_ms,
+            identity_id: row.identity_id,
             available: row.available,
         }
     }
