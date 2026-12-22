@@ -30,7 +30,8 @@ duração, MBID, hash do áudio, fonte, URI, caminho e tamanho. Itens e plays ap
 - Religar o retrato religa tudo que aponta para ele, em todos os commits.
 - Um retrato que já foi religado não é reaproveitado por itens novos. Assim, corrigir uma religação
   errada nunca leva junto itens que estavam certos.
-- Retratos não são apagados, nem fundidos entre si.
+- Retratos nunca são fundidos. Só são apagados quando o usuário apaga o histórico de escuta e nada
+  mais usa o retrato: não pode sobrar rastro do que foi ouvido.
 - É local. O que circula entre aparelhos continua sendo a `RecordingRef`, que pode ser derivada
   dele.
 

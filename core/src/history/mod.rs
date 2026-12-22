@@ -83,6 +83,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
+use crate::identity;
 use crate::library::UNKNOWN_ARTIST;
 use crate::normalize;
 use crate::ulid;
@@ -498,15 +499,18 @@ impl ListeningHistory {
     pub fn record_play(&self, play: PlayRecord) -> Result<String> {
         validate_play(&play)?;
         let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let identity_id = identity::identity_for(&tx, &play.recording_id)?
+            .ok_or(HistoryError::UnknownRecording)?;
         let id = ulid::new_ulid_at(play.started_at as u64);
-        let inserted = conn.execute(
+        tx.execute(
             "INSERT INTO play (
                 id, recording_id, started_at, ended_at, played_ms, track_ms, end_reason,
                 context_playlist_id, title, title_sort, artist, artist_sort, album, album_sort,
-                duration_ms
+                duration_ms, identity_id
              )
              SELECT ?1, r.id, ?2, ?3, ?4, ?5, ?6, ?7, r.title, r.title_sort, r.effective_artist,
-                    r.effective_artist_sort, r.album, r.album_sort, r.duration_ms
+                    r.effective_artist_sort, r.album, r.album_sort, r.duration_ms, ?9
              FROM recording r WHERE r.id = ?8",
             rusqlite::params![
                 id,
@@ -517,11 +521,10 @@ impl ListeningHistory {
                 play.end_reason.as_db_str(),
                 play.context_playlist_id,
                 play.recording_id,
+                identity_id,
             ],
         )?;
-        if inserted == 0 {
-            return Err(HistoryError::UnknownRecording);
-        }
+        tx.commit()?;
         Ok(id)
     }
 
@@ -927,6 +930,7 @@ impl ListeningHistory {
             "DELETE FROM play WHERE started_at >= ?1 AND started_at < ?2",
             (range.from_ms, range.to_ms),
         )? as u32;
+        identity::delete_unused(&tx)?;
         tx.commit()?;
         Ok(deleted)
     }
@@ -937,6 +941,7 @@ impl ListeningHistory {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
         let deleted = tx.execute("DELETE FROM play", [])? as u32;
+        identity::delete_unused(&tx)?;
         tx.commit()?;
         Ok(deleted)
     }

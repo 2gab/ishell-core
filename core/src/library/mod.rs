@@ -33,6 +33,7 @@
 
 mod migrations;
 
+use crate::identity;
 use crate::normalize;
 use crate::ulid;
 
@@ -157,7 +158,7 @@ pub struct ScanSummary {
 /// One file as reported by the Android-side scanner for a given source. Not
 /// yet a `Recording` — `upsert_batch` decides whether it is a new recording,
 /// an update to an existing one, or an unchanged re-scan.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ScannedTrack {
     pub uri: String,
     pub title: String,
@@ -235,7 +236,7 @@ pub struct LocationRow {
 /// `mediastore` over `saf_tree` over `file`, since MediaStore is the default
 /// source (ADR 0006 level 1). Used both by `locations()` (first row) and by
 /// the `uri` column of `tracks()`/`track()`.
-const PREFERRED_LOCATION_ORDER_BY: &str = "ORDER BY l.last_seen_scan DESC, \
+pub(crate) const PREFERRED_LOCATION_ORDER_BY: &str = "ORDER BY l.last_seen_scan DESC, \
      CASE s.kind WHEN 'mediastore' THEN 0 WHEN 'saf_tree' THEN 1 ELSE 2 END";
 
 fn track_row_from_sql(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
@@ -384,6 +385,12 @@ impl Library {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
 
+        // What goes away now is remembered as it last was.
+        identity::refresh(
+            &tx,
+            "SELECT recording_id FROM location WHERE source_id = ?1 AND last_seen_scan != ?2",
+            (&scan.source_id, scan.scan_seq),
+        )?;
         tx.execute(
             "DELETE FROM location WHERE source_id = ?1 AND last_seen_scan != ?2",
             (&scan.source_id, scan.scan_seq),
@@ -544,6 +551,11 @@ impl Library {
     pub fn remove_source(&self, id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
+        identity::refresh(
+            &tx,
+            "SELECT recording_id FROM location WHERE source_id = ?1",
+            [id],
+        )?;
         tx.execute("DELETE FROM source WHERE id = ?1", [id])?;
         tx.execute(
             "DELETE FROM recording WHERE id NOT IN (SELECT DISTINCT recording_id FROM location)",

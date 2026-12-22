@@ -117,6 +117,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::history::TimeRange;
+use crate::identity;
 use crate::normalize;
 use crate::now_unix_ms;
 use crate::ulid;
@@ -231,6 +232,9 @@ pub struct ItemRow {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub duration_ms: Option<i64>,
+    /// What to ask [`crate::library::Library`] for the candidates of an
+    /// unavailable item with. Items of the same track share it.
+    pub identity_id: Option<String>,
     /// `recording_id.is_some()`, kept as its own field so callers (and the
     /// `core-ffi`/Kotlin side) don't need to re-derive it.
     pub available: bool,
@@ -449,6 +453,7 @@ struct PendingOp {
     item_id: String,
     after_item_id: Option<String>,
     recording_id: Option<String>,
+    identity_id: Option<String>,
     title: Option<String>,
     artist: Option<String>,
     album: Option<String>,
@@ -525,6 +530,7 @@ impl PlaylistStore for SqlitePlaylistStore {
             } else {
                 let (title, artist, album, duration_ms) =
                     fetch_recording_snapshot(&tx, recording_id)?;
+                let identity_id = identity::identity_for(&tx, recording_id)?;
                 let item_id = ulid::new_ulid();
                 append_pending_op(
                     &tx,
@@ -533,6 +539,7 @@ impl PlaylistStore for SqlitePlaylistStore {
                         item_id: item_id.clone(),
                         after_item_id: previous.clone(),
                         recording_id: Some(recording_id.clone()),
+                        identity_id: identity_id.clone(),
                         title: Some(title.clone()),
                         artist: artist.clone(),
                         album: album.clone(),
@@ -543,6 +550,7 @@ impl PlaylistStore for SqlitePlaylistStore {
                     available: true,
                     item_id,
                     recording_id: Some(recording_id.clone()),
+                    identity_id: identity_id.clone(),
                     title,
                     artist,
                     album,
@@ -616,6 +624,7 @@ impl PlaylistStore for SqlitePlaylistStore {
                 item_id: item_id.to_string(),
                 after_item_id,
                 recording_id: None,
+                identity_id: None,
                 title: None,
                 artist: None,
                 album: None,
@@ -1061,6 +1070,7 @@ fn item_row_from_row(row: &Row<'_>) -> rusqlite::Result<ItemRow> {
         available: recording_id.is_some(),
         item_id: row.get("item_id")?,
         recording_id,
+        identity_id: row.get("identity_id")?,
         title: row.get("title")?,
         artist: row.get("artist")?,
         album: row.get("album")?,
@@ -1070,7 +1080,7 @@ fn item_row_from_row(row: &Row<'_>) -> rusqlite::Result<ItemRow> {
 
 fn load_worktree_items(conn: &Connection) -> Result<Vec<ItemRow>> {
     let mut statement = conn.prepare(
-        "SELECT item_id, recording_id, title, artist, album, duration_ms
+        "SELECT item_id, recording_id, identity_id, title, artist, album, duration_ms
          FROM worktree_item ORDER BY position",
     )?;
     let rows = statement
@@ -1081,7 +1091,7 @@ fn load_worktree_items(conn: &Connection) -> Result<Vec<ItemRow>> {
 
 fn load_commit_items(conn: &Connection, commit_id: &str) -> Result<Vec<ItemRow>> {
     let mut statement = conn.prepare(
-        "SELECT item_id, recording_id, title, artist, album, duration_ms
+        "SELECT item_id, recording_id, identity_id, title, artist, album, duration_ms
          FROM playlist_commit_item WHERE commit_id = ?1 ORDER BY position",
     )?;
     let rows = statement
@@ -1094,8 +1104,9 @@ fn rewrite_worktree_items(tx: &Transaction, items: &[ItemRow]) -> Result<()> {
     tx.execute("DELETE FROM worktree_item", [])?;
     for (position, item) in items.iter().enumerate() {
         tx.execute(
-            "INSERT INTO worktree_item (position, item_id, recording_id, title, artist, album, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO worktree_item
+                (position, item_id, recording_id, title, artist, album, duration_ms, identity_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![
                 position as i64,
                 item.item_id,
@@ -1104,6 +1115,7 @@ fn rewrite_worktree_items(tx: &Transaction, items: &[ItemRow]) -> Result<()> {
                 item.artist,
                 item.album,
                 item.duration_ms,
+                item.identity_id,
             ],
         )?;
     }
@@ -1114,8 +1126,9 @@ fn write_commit_items(tx: &Transaction, commit_id: &str, items: &[ItemRow]) -> R
     for (position, item) in items.iter().enumerate() {
         tx.execute(
             "INSERT INTO playlist_commit_item
-                (commit_id, position, item_id, recording_id, title, artist, album, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (commit_id, position, item_id, recording_id, title, artist, album, duration_ms,
+                 identity_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             rusqlite::params![
                 commit_id,
                 position as i64,
@@ -1125,6 +1138,7 @@ fn write_commit_items(tx: &Transaction, commit_id: &str, items: &[ItemRow]) -> R
                 item.artist,
                 item.album,
                 item.duration_ms,
+                item.identity_id,
             ],
         )?;
     }
@@ -1134,8 +1148,8 @@ fn write_commit_items(tx: &Transaction, commit_id: &str, items: &[ItemRow]) -> R
 fn append_pending_op(tx: &Transaction, op: &PendingOp) -> Result<()> {
     tx.execute(
         "INSERT INTO worktree_pending_op
-            (kind, item_id, after_item_id, recording_id, title, artist, album, duration_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (kind, item_id, after_item_id, recording_id, title, artist, album, duration_ms, identity_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         rusqlite::params![
             op.kind.as_db_str(),
             op.item_id,
@@ -1145,6 +1159,7 @@ fn append_pending_op(tx: &Transaction, op: &PendingOp) -> Result<()> {
             op.artist,
             op.album,
             op.duration_ms,
+            op.identity_id,
         ],
     )?;
     Ok(())
@@ -1196,6 +1211,7 @@ fn insert_recordings(
 
     for (offset, recording_id) in recording_ids.iter().enumerate() {
         let (title, artist, album, duration_ms) = fetch_recording_snapshot(conn, recording_id)?;
+        let identity_id = identity::identity_for(conn, recording_id)?;
         let item_id = ulid::new_ulid();
 
         ops.push(PendingOp {
@@ -1203,6 +1219,7 @@ fn insert_recordings(
             item_id: item_id.clone(),
             after_item_id: cursor.clone(),
             recording_id: Some(recording_id.clone()),
+            identity_id: identity_id.clone(),
             title: Some(title.clone()),
             artist: artist.clone(),
             album: album.clone(),
@@ -1215,6 +1232,7 @@ fn insert_recordings(
                 available: true,
                 item_id: item_id.clone(),
                 recording_id: Some(recording_id.clone()),
+                identity_id: identity_id.clone(),
                 title,
                 artist,
                 album,
@@ -1266,6 +1284,7 @@ fn compute_net_ops(base: &[ItemRow], current: &[ItemRow]) -> Vec<PendingOp> {
                 item_id: item.item_id.clone(),
                 after_item_id: previous.clone(),
                 recording_id: item.recording_id.clone(),
+                identity_id: item.identity_id.clone(),
                 title: Some(item.title.clone()),
                 artist: item.artist.clone(),
                 album: item.album.clone(),
@@ -1277,6 +1296,7 @@ fn compute_net_ops(base: &[ItemRow], current: &[ItemRow]) -> Vec<PendingOp> {
                 item_id: item.item_id.clone(),
                 after_item_id: previous.clone(),
                 recording_id: None,
+                identity_id: None,
                 title: None,
                 artist: None,
                 album: None,
@@ -1295,6 +1315,7 @@ fn remove_op(item_id: &str) -> PendingOp {
         item_id: item_id.to_string(),
         after_item_id: None,
         recording_id: None,
+        identity_id: None,
         title: None,
         artist: None,
         album: None,
@@ -1340,8 +1361,9 @@ fn create_commit_row(
     for (seq, op) in ops.iter().enumerate() {
         tx.execute(
             "INSERT INTO playlist_operation
-                (commit_id, seq, kind, item_id, after_item_id, recording_id, title, artist, album, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (commit_id, seq, kind, item_id, after_item_id, recording_id, title, artist, album,
+                 duration_ms, identity_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             rusqlite::params![
                 commit_id,
                 seq as i64,
@@ -1353,6 +1375,7 @@ fn create_commit_row(
                 op.artist,
                 op.album,
                 op.duration_ms,
+                op.identity_id,
             ],
         )?;
     }
