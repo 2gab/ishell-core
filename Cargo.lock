@@ -388,6 +388,7 @@ dependencies = [
 name = "ishell-core-ffi"
 version = "0.1.0"
 dependencies = [
+ "ishell-audiohash",
  "ishell-core",
  "rusqlite",
  "uniffi",
