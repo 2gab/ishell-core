@@ -75,6 +75,12 @@ impl From<rusqlite::Error> for LibraryError {
 
 type Result<T> = std::result::Result<T, LibraryError>;
 
+/// The newest database schema this version reads, and the one it writes: for
+/// apps to tell whether they can import a database.
+pub fn schema_version() -> u32 {
+    migrations::SCHEMA_VERSION
+}
+
 /// Where a scanned file was found. Mirrors `source.kind` in the schema as
 /// text (`mediastore`/`saf_tree`/`file`) rather than a SQL `CHECK`
 /// constraint, so a future kind doesn't need a migration.
@@ -286,8 +292,18 @@ impl Library {
     /// Opens (creating if needed) the library database at `db_path`,
     /// enabling WAL journaling and foreign key enforcement, and applying any
     /// pending schema migrations.
+    ///
+    /// A database made by a newer version is refused, and left untouched:
+    /// this one would write to it without knowing what the new parts need.
     pub fn open(db_path: &str) -> Result<Self> {
         let conn = Connection::open(db_path)?;
+        let version = migrations::version_of(&conn)?;
+        if version > i64::from(schema_version()) {
+            return Err(LibraryError::Database(format!(
+                "schema {version} is newer than {}, the last one this version knows",
+                schema_version()
+            )));
+        }
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         migrations::apply(&conn)?;

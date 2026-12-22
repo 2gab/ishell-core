@@ -16,12 +16,25 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0002_playlists.sql"),
     include_str!("migrations/0003_listening_history.sql"),
     include_str!("migrations/0004_playlist_activity.sql"),
+    include_str!("migrations/0005_track_identity.sql"),
 ];
 
-pub fn apply(conn: &Connection) -> Result<()> {
-    let current_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+/// The schema this build writes: how many migrations there are.
+pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
-    for (index, sql) in MIGRATIONS.iter().enumerate() {
+pub fn version_of(conn: &Connection) -> Result<i64> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+}
+
+pub fn apply(conn: &Connection) -> Result<()> {
+    apply_up_to(conn, MIGRATIONS.len())
+}
+
+/// The first `count` migrations only: for tests that need an older database.
+pub(crate) fn apply_up_to(conn: &Connection, count: usize) -> Result<()> {
+    let current_version = version_of(conn)?;
+
+    for (index, sql) in MIGRATIONS.iter().take(count).enumerate() {
         let version = (index + 1) as i64;
         if version <= current_version {
             continue;
@@ -35,24 +48,4 @@ pub fn apply(conn: &Connection) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn applies_cleanly_from_scratch() {
-        let conn = Connection::open_in_memory().unwrap();
-        apply(&conn).unwrap();
-
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, MIGRATIONS.len() as i64);
-    }
-
-    #[test]
-    fn is_idempotent() {
-        let conn = Connection::open_in_memory().unwrap();
-        apply(&conn).unwrap();
-        apply(&conn).unwrap();
-    }
-}
+mod tests;
