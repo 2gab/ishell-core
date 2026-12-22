@@ -662,6 +662,7 @@ fn details(track: &ScannedTrack, hash: Option<&str>) -> FileDetails {
         size: track.size,
         mtime: track.mtime,
         audio_hash: hash.map(str::to_string),
+        genres: Some(vec![]),
         mbid: None,
     }
 }

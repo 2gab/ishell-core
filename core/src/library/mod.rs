@@ -212,6 +212,9 @@ pub struct ScannedTrack {
     /// See [`FileDetails::audio_hash`]. If it isn't known during the scan, it
     /// can come later.
     pub audio_hash: Option<String>,
+    /// In the order of the tag, one by one. `None` if the scanner didn't
+    /// look, which is not the same as there being none.
+    pub genres: Option<Vec<String>>,
 }
 
 /// A file of a source, for [`Library::files_needing_details`].
@@ -245,6 +248,8 @@ pub struct FileDetails {
     pub audio_hash: Option<String>,
     /// `None` leaves the one that is known.
     pub mbid: Option<String>,
+    /// `None` leaves those that are known.
+    pub genres: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -277,6 +282,7 @@ pub struct TrackRow {
     pub bitrate: Option<i64>,
     pub sample_rate: Option<i64>,
     pub mbid: Option<String>,
+    pub genres: Vec<String>,
     pub added_at: i64,
     pub updated_at: i64,
     /// The preferred location's URI — see [`PREFERRED_LOCATION_ORDER_BY`] for
@@ -309,6 +315,46 @@ pub struct LocationRow {
 pub(crate) const PREFERRED_LOCATION_ORDER_BY: &str = "ORDER BY l.last_seen_scan DESC, \
      CASE s.kind WHEN 'mediastore' THEN 0 WHEN 'saf_tree' THEN 1 ELSE 2 END";
 
+/// Between the genres of a row of [`track_select`]: no tag has it, since
+/// [`set_genres`] leaves out control characters.
+const GENRE_SEPARATOR: char = '\u{1f}';
+
+/// Selects recordings, `r`, with what [`track_row_from_sql`] needs.
+fn track_select() -> String {
+    format!(
+        "SELECT r.*,
+                (SELECT l.uri FROM location l JOIN source s ON s.id = l.source_id
+                 WHERE l.recording_id = r.id {PREFERRED_LOCATION_ORDER_BY} LIMIT 1) AS uri,
+                (SELECT group_concat(g.name, char(31) ORDER BY g.position)
+                 FROM recording_genre g WHERE g.recording_id = r.id) AS genres
+         FROM recording r"
+    )
+}
+
+/// Replaces the genres of a recording: trimmed, without repeated ones.
+fn set_genres(conn: &Connection, recording_id: &str, genres: &[String]) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM recording_genre WHERE recording_id = ?1",
+        [recording_id],
+    )?;
+    let mut keys: Vec<String> = Vec::new();
+    for genre in genres {
+        let name = genre.replace(char::is_control, " ");
+        let name = name.trim();
+        let key = normalize::sort_key(name);
+        if key.is_empty() || keys.contains(&key) {
+            continue;
+        }
+        conn.prepare_cached(
+            "INSERT INTO recording_genre (recording_id, position, name, name_sort)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute((recording_id, keys.len() as i64, name, &key))?;
+        keys.push(key);
+    }
+    Ok(())
+}
+
 fn track_row_from_sql(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
     Ok(TrackRow {
         id: row.get("id")?,
@@ -324,6 +370,10 @@ fn track_row_from_sql(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
         bitrate: row.get("bitrate")?,
         sample_rate: row.get("sample_rate")?,
         mbid: row.get("mbid")?,
+        genres: row
+            .get::<_, Option<String>>("genres")?
+            .map(|genres| genres.split(GENRE_SEPARATOR).map(str::to_string).collect())
+            .unwrap_or_default(),
         added_at: row.get("added_at")?,
         updated_at: row.get("updated_at")?,
         uri: row.get("uri")?,
@@ -331,13 +381,9 @@ fn track_row_from_sql(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
 }
 
 fn track_by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<TrackRow>> {
-    conn.prepare_cached(&format!(
-        "SELECT r.*, (SELECT l.uri FROM location l JOIN source s ON s.id = l.source_id
-                      WHERE l.recording_id = r.id {PREFERRED_LOCATION_ORDER_BY} LIMIT 1) AS uri
-         FROM recording r WHERE r.id = ?1"
-    ))?
-    .query_row([id], track_row_from_sql)
-    .optional()
+    conn.prepare_cached(&format!("{} WHERE r.id = ?1", track_select()))?
+        .query_row([id], track_row_from_sql)
+        .optional()
 }
 
 const FILE_SELECT: &str = "SELECT l.recording_id, r.title, l.uri, l.path, l.size, l.mtime, \
@@ -554,12 +600,15 @@ impl Library {
                     |row| row.get(0),
                 )
                 .optional()?;
-            let mbid = clean_id(file.mbid.as_deref());
-            if let (Some(recording_id), Some(mbid)) = (recording_id, mbid) {
-                tx.execute(
-                    "UPDATE recording SET mbid = ?1 WHERE id = ?2",
-                    (mbid, recording_id),
-                )?;
+            let Some(recording_id) = recording_id else {
+                continue;
+            };
+            tx.execute(
+                "UPDATE recording SET mbid = COALESCE(?1, mbid) WHERE id = ?2",
+                (clean_id(file.mbid.as_deref()), &recording_id),
+            )?;
+            if let Some(genres) = &file.genres {
+                set_genres(&tx, &recording_id, genres)?;
             }
         }
         let outcome = identity::relink_missing(&tx)?;
@@ -709,11 +758,9 @@ impl Library {
         let album_sort = album.map(normalize::sort_key);
 
         let mut statement = conn.prepare(&format!(
-            "SELECT r.*, (SELECT l.uri FROM location l JOIN source s ON s.id = l.source_id
-                          WHERE l.recording_id = r.id {PREFERRED_LOCATION_ORDER_BY} LIMIT 1) AS uri
-             FROM recording r
-             WHERE r.effective_artist_sort = ?1 AND r.album_sort IS ?2
-             ORDER BY r.disc_no, r.track_no, r.title_sort"
+            "{} WHERE r.effective_artist_sort = ?1 AND r.album_sort IS ?2
+             ORDER BY r.disc_no, r.track_no, r.title_sort",
+            track_select()
         ))?;
         let rows = statement
             .query_map((artist_sort, album_sort), track_row_from_sql)?
@@ -863,7 +910,8 @@ fn upsert_one(
     let artist_key_sort = normalize::sort_key(&artist);
     let mbid = clean_id(track.mbid.as_deref());
     let audio_hash = clean_id(track.audio_hash.as_deref());
-    let details_at = audio_hash.as_ref().map(|_| now);
+    let has_details = audio_hash.is_some() && track.genres.is_some();
+    let details_at = has_details.then_some(now);
 
     let existing_location = match existing_location {
         Some((recording_id, size, mtime)) if size != track.size || mtime != track.mtime => {
@@ -931,6 +979,9 @@ fn upsert_one(
                 &artist_key_sort,
                 now,
             )?;
+            if let Some(genres) = &track.genres {
+                set_genres(tx, &recording_id, genres)?;
+            }
             tx.execute(
                 "UPDATE location SET size = ?1, mtime = ?2, last_seen_scan = ?3,
                     path = COALESCE(?6, path), audio_hash = ?7, details_at = ?8
@@ -981,11 +1032,20 @@ fn upsert_one(
                 // Same normalized metadata as a recording from a different
                 // source: attach this location to it rather than inserting a
                 // duplicate. Metadata is left as-is — it already matches by
-                // construction of the dedup query. An MBID may be new.
+                // construction of the dedup query. What may be
+                // new is an MBID, or genres.
                 tx.execute(
                     "UPDATE recording SET mbid = COALESCE(mbid, ?1) WHERE id = ?2",
                     (&mbid, &recording_id),
                 )?;
+                let has_genres = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM recording_genre WHERE recording_id = ?1)",
+                    [&recording_id],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                if let (false, Some(genres)) = (has_genres, &track.genres) {
+                    set_genres(tx, &recording_id, genres)?;
+                }
                 recording_id
             } else {
                 let recording_id = ulid::new_ulid();
@@ -1023,6 +1083,9 @@ fn upsert_one(
                     ],
                 )?;
                 counters.added += 1;
+                if let Some(genres) = &track.genres {
+                    set_genres(tx, &recording_id, genres)?;
+                }
                 recording_id
             };
 

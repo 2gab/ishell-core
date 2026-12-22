@@ -733,3 +733,89 @@ fn untagged_track_never_relinks() {
     assert_eq!(summary.relinked, 0);
     assert!(!store.worktree().unwrap().items[0].available);
 }
+
+// --- genres -----------------------------------------------------------------------
+
+fn only_track(lib: &Library) -> TrackRow {
+    let mut tracks = lib.tracks("Lia Prado", Some("Mar Aberto")).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(lib.track(&tracks[0].id).unwrap().unwrap(), tracks[0]);
+    tracks.remove(0)
+}
+
+fn with_genres(uri: &str, mtime: i64, genres: Option<&[&str]>) -> ScannedTrack {
+    let mut farol = track(uri, "Farol", "Lia Prado", "Mar Aberto", 3);
+    farol.mtime = Some(mtime);
+    farol.genres = genres.map(|genres| genres.iter().map(ToString::to_string).collect());
+    farol
+}
+
+fn scan(lib: &Library, root: &str, tracks: Vec<ScannedTrack>) {
+    let scan = lib.begin_scan(mediastore(root)).unwrap();
+    lib.upsert_batch(&scan, tracks).unwrap();
+    lib.finish_scan(scan).unwrap();
+}
+
+#[test]
+fn genres_are_kept_in_order_and_clean() {
+    let lib = Library::open(":memory:").unwrap();
+    let genres = [" Samba ", "", "MPB", "samba", "Bossa\u{1f}Nova", "  "];
+    scan(
+        &lib,
+        "a",
+        vec![with_genres("content://1", 1, Some(&genres))],
+    );
+    assert_eq!(only_track(&lib).genres, ["Samba", "MPB", "Bossa Nova"]);
+
+    // Not looked at, and then looked at and none.
+    scan(&lib, "a", vec![with_genres("content://1", 2, None)]);
+    assert_eq!(only_track(&lib).genres.len(), 3);
+    scan(&lib, "a", vec![with_genres("content://1", 3, Some(&[]))]);
+    assert!(only_track(&lib).genres.is_empty());
+}
+
+#[test]
+fn genres_come_from_a_second_source_or_from_the_details() {
+    let lib = Library::open(":memory:").unwrap();
+    scan(&lib, "a", vec![with_genres("content://1", 1, None)]);
+    scan(
+        &lib,
+        "b",
+        vec![with_genres("content://2", 1, Some(&["MPB"]))],
+    );
+    assert_eq!(only_track(&lib).genres, ["MPB"]);
+
+    let source = lib.sources().unwrap()[0].id.clone();
+    let file = lib.files_needing_details(&source, 10).unwrap().remove(0);
+    assert!(!file.has_details);
+    let details = |genres| FileDetails {
+        uri: file.uri.clone(),
+        size: file.size,
+        mtime: file.mtime,
+        genres,
+        ..FileDetails::default()
+    };
+    let choro = details(Some(vec!["Choro".to_string()]));
+    lib.add_file_details(&source, vec![choro]).unwrap();
+    assert_eq!(only_track(&lib).genres, ["Choro"]);
+    lib.add_file_details(&source, vec![details(None)]).unwrap();
+    assert_eq!(only_track(&lib).genres, ["Choro"]);
+}
+
+#[test]
+fn genres_leave_with_their_recording() {
+    let lib = Library::open(":memory:").unwrap();
+    scan(
+        &lib,
+        "a",
+        vec![with_genres("content://1", 1, Some(&["MPB"]))],
+    );
+    scan(&lib, "a", vec![]);
+    let conn = lib.shared_connection();
+    let left: i64 = conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM recording_genre", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+}

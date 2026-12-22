@@ -186,6 +186,7 @@ impl From<ScannedTrack> for library::ScannedTrack {
             mbid: track.mbid,
             path: None,
             audio_hash: None,
+            genres: None,
         }
     }
 }
