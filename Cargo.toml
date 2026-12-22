@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 [workspace]
 resolver = "2"
-members = ["core", "core-ffi", "uniffi-bindgen"]
+members = ["audiohash", "core", "core-ffi", "uniffi-bindgen"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,3 +16,7 @@ codegen-units = 1
 strip = true
 # "z" measured smallest on arm64-v8a (the ABI that ships) — see PR body for the table.
 opt-level = "z"
+
+# Hashing reads whole files: "z" here takes 1.8 times as long.
+[profile.release.package.sha2]
+opt-level = 3
