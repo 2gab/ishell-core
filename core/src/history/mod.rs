@@ -67,8 +67,8 @@
 //! counted, still grouped (by snapshot) and still displayable -- just
 //! `available: false`. When a later scan brings a matching recording back
 //! (e.g. a file moved to a new URI, or a removed source re-added),
-//! [`relink_orphaned_plays`] -- called by
-//! [`crate::library::Library::finish_scan`] -- points them at it again.
+//! they are pointed at it again, together with the playlists (see
+//! [`crate::identity`]).
 //!
 //! **Live metadata wins over the snapshot.** While a play is still linked,
 //! queries group and display it by the recording's *current* metadata (so
@@ -81,10 +81,9 @@ mod tests;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{Connection, Row};
 
-use crate::library::UNKNOWN_ARTIST;
-use crate::normalize;
+use crate::identity;
 use crate::ulid;
 
 /// Errors from any [`ListeningHistory`] operation.
@@ -498,15 +497,18 @@ impl ListeningHistory {
     pub fn record_play(&self, play: PlayRecord) -> Result<String> {
         validate_play(&play)?;
         let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let identity_id = identity::identity_for(&tx, &play.recording_id)?
+            .ok_or(HistoryError::UnknownRecording)?;
         let id = ulid::new_ulid_at(play.started_at as u64);
-        let inserted = conn.execute(
+        tx.execute(
             "INSERT INTO play (
                 id, recording_id, started_at, ended_at, played_ms, track_ms, end_reason,
                 context_playlist_id, title, title_sort, artist, artist_sort, album, album_sort,
-                duration_ms
+                duration_ms, identity_id
              )
              SELECT ?1, r.id, ?2, ?3, ?4, ?5, ?6, ?7, r.title, r.title_sort, r.effective_artist,
-                    r.effective_artist_sort, r.album, r.album_sort, r.duration_ms
+                    r.effective_artist_sort, r.album, r.album_sort, r.duration_ms, ?9
              FROM recording r WHERE r.id = ?8",
             rusqlite::params![
                 id,
@@ -517,11 +519,10 @@ impl ListeningHistory {
                 play.end_reason.as_db_str(),
                 play.context_playlist_id,
                 play.recording_id,
+                identity_id,
             ],
         )?;
-        if inserted == 0 {
-            return Err(HistoryError::UnknownRecording);
-        }
+        tx.commit()?;
         Ok(id)
     }
 
@@ -815,9 +816,8 @@ impl ListeningHistory {
     /// `range` -- "new" in the stats header. Skips don't make a recording
     /// heard: one first skipped before `range` and first really played in
     /// it is new. Plays whose recording left the library (`recording_id`
-    /// NULL) are ignored; when the recording comes back and
-    /// [`relink_orphaned_plays`] re-attaches them, their old plays count
-    /// again as its history, so a rescanned recording is not "new".
+    /// NULL) are ignored; when the recording comes back they count again as
+    /// its history, so a rescanned recording is not "new".
     pub fn new_recordings(&self, range: TimeRange) -> Result<u32> {
         let range = range.validate()?;
         let conn = self.conn.lock().unwrap();
@@ -927,6 +927,7 @@ impl ListeningHistory {
             "DELETE FROM play WHERE started_at >= ?1 AND started_at < ?2",
             (range.from_ms, range.to_ms),
         )? as u32;
+        identity::delete_unused(&tx)?;
         tx.commit()?;
         Ok(deleted)
     }
@@ -937,6 +938,7 @@ impl ListeningHistory {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
         let deleted = tx.execute("DELETE FROM play", [])? as u32;
+        identity::delete_unused(&tx)?;
         tx.commit()?;
         Ok(deleted)
     }
@@ -1000,62 +1002,4 @@ fn play_row_from_sql(row: &Row<'_>) -> rusqlite::Result<PlayRow> {
         available: row.get("available")?,
         counted: row.get("counted")?,
     })
-}
-
-/// Points plays whose recording left the library (`recording_id` cleared
-/// by `ON DELETE SET NULL`) at a recording that has (re)appeared with the
-/// same normalized title, effective artist and album, and a duration within
-/// 2 seconds of the snapshot's -- the same conservative match as the
-/// library's cross-source dedup and the playlists' relink
-/// ([`crate::playlist::relink_orphaned_items`]). Plays whose snapshot has
-/// no title, no album, no tagged artist (effective artist is the "unknown
-/// artist" fallback) or no duration never relink. Called by
-/// [`crate::library::Library::finish_scan`] inside its transaction; returns
-/// how many plays were relinked.
-pub(crate) fn relink_orphaned_plays(tx: &Transaction) -> rusqlite::Result<u32> {
-    let unknown_artist_sort = normalize::sort_key(UNKNOWN_ARTIST);
-    // Orphans first (cheap: few rows, if any), then one indexed lookup each
-    // (idx_recording_dedup covers title_sort/effective_artist_sort/
-    // album_sort).
-    type Orphan = (String, String, String, String, i64);
-    let orphans: Vec<Orphan> = {
-        let mut statement = tx.prepare(
-            "SELECT id, title_sort, artist_sort, album_sort, duration_ms FROM play
-             WHERE recording_id IS NULL AND title_sort != '' AND artist_sort != ?1
-               AND album_sort IS NOT NULL AND album_sort != '' AND duration_ms IS NOT NULL",
-        )?;
-        statement
-            .query_map([&unknown_artist_sort], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    let mut relinked = 0u32;
-    for (play_id, title_sort, artist_sort, album_sort, duration_ms) in orphans {
-        let matched: Option<String> = tx
-            .query_row(
-                "SELECT id FROM recording
-                 WHERE title_sort = ?1 AND effective_artist_sort = ?2 AND album_sort = ?3
-                   AND duration_ms IS NOT NULL AND ABS(duration_ms - ?4) <= 2000
-                 ORDER BY id LIMIT 1",
-                (&title_sort, &artist_sort, &album_sort, duration_ms),
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(recording_id) = matched {
-            tx.execute(
-                "UPDATE play SET recording_id = ?1 WHERE id = ?2",
-                (recording_id, play_id),
-            )?;
-            relinked += 1;
-        }
-    }
-    Ok(relinked)
 }

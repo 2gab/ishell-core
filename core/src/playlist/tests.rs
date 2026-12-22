@@ -37,6 +37,7 @@ fn seed_library(lib: &Library, songs: &[(&str, &str, &str, i64)]) -> Vec<String>
             size: Some(1_000),
             mtime: Some(1_000 + i as i64),
             mbid: None,
+            ..ScannedTrack::default()
         })
         .collect();
     lib.upsert_batch(&scan, tracks).unwrap();
@@ -73,7 +74,8 @@ fn item_id_of(items: &[ItemRow], title: &str) -> String {
 fn commit_ops(conn: &Connection, commit_id: &str) -> Vec<PendingOp> {
     let mut statement = conn
         .prepare(
-            "SELECT kind, item_id, after_item_id, recording_id, title, artist, album, duration_ms
+            "SELECT kind, item_id, after_item_id, recording_id, title, artist, album, duration_ms,
+                    identity_id
              FROM playlist_operation WHERE commit_id = ?1 ORDER BY seq",
         )
         .unwrap();
@@ -88,6 +90,7 @@ fn commit_ops(conn: &Connection, commit_id: &str) -> Vec<PendingOp> {
                 artist: row.get(5)?,
                 album: row.get(6)?,
                 duration_ms: row.get(7)?,
+                identity_id: row.get(8)?,
             })
         })
         .unwrap()
@@ -112,6 +115,7 @@ fn replay_commit(conn: &Connection, commit_id: &str, start: Vec<ItemRow>) -> Vec
                         item_id: op.item_id.clone(),
                         available: op.recording_id.is_some(),
                         recording_id: op.recording_id.clone(),
+                        identity_id: op.identity_id.clone(),
                         title: op.title.clone().unwrap(),
                         artist: op.artist.clone(),
                         album: op.album.clone(),

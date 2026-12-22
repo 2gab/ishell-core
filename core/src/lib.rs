@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 pub mod history;
+mod identity;
 pub mod library;
 pub(crate) mod normalize;
 pub mod playlist;

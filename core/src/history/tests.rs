@@ -27,6 +27,7 @@ fn scanned(uri: &str, title: &str, artist: &str, album: &str, duration_ms: i64) 
         size: Some(1_000),
         mtime: Some(1_000),
         mbid: None,
+        ..ScannedTrack::default()
     }
 }
 
@@ -1341,12 +1342,6 @@ fn load_100k_plays_stats_queries_under_50ms() {
     let history = ListeningHistory::new(lib.shared_connection());
 
     let start = MAR_11 - 730 * DAY;
-    {
-        let conn = lib.shared_connection();
-        let conn = conn.lock().unwrap();
-        conn.execute_batch("BEGIN").unwrap();
-        drop(conn);
-    }
     for i in 0..100_000i64 {
         // Deterministic spread: some skips, mostly full plays.
         let id = &ids[(i * 7919 % ids.len() as i64) as usize];
@@ -1355,11 +1350,6 @@ fn load_100k_plays_stats_queries_under_50ms() {
             .record_play(play(id, start + i * 631_000, played, 3 * MIN))
             .unwrap();
     }
-    lib.shared_connection()
-        .lock()
-        .unwrap()
-        .execute_batch("COMMIT")
-        .unwrap();
 
     // 2k playlist commits over the same two years, 100 of them merges, plus
     // 200 playlists. Only the rows playlist_activity reads: it never touches

@@ -36,17 +36,21 @@ fn fold_diacritic(c: char) -> char {
 /// doesn't leave a dangling match against a shorter prefix.
 const LEADING_ARTICLES: &[&str] = &["the ", "a ", "o "];
 
+/// Lowercased and accent-folded, with nothing taken out: for searching.
+pub fn fold(display: &str) -> String {
+    display
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(fold_diacritic)
+        .collect()
+}
+
 /// Normalizes a display string into a sort key: lowercased, accent-folded,
 /// with a leading article dropped. Empty/whitespace-only input normalizes to
 /// an empty string (callers decide the "unknown" fallback, e.g.
 /// `effective_artist`).
 pub fn sort_key(display: &str) -> String {
-    let folded: String = display
-        .trim()
-        .chars()
-        .flat_map(char::to_lowercase)
-        .map(fold_diacritic)
-        .collect();
+    let folded = fold(display.trim());
 
     for article in LEADING_ARTICLES {
         if let Some(rest) = folded.strip_prefix(article) {

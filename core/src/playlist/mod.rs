@@ -36,14 +36,10 @@
 //! `recording_id` column doc in `migrations/0002_playlists.sql`. The item
 //! keeps its snapshot (`title`/`artist`/`album`/`duration_ms`, taken at
 //! insertion time) and is reported with `available: false` via
-//! [`ItemRow::recording_id`] becoming `None`. If a matching recording
-//! (re)appears in a later scan, [`relink_orphaned_items`] -- called by
-//! [`crate::library::Library::finish_scan`] inside its own transaction --
-//! fills `recording_id` back in across every table that carries one,
-//! using the same conservative match the Library's own cross-source dedup
-//! uses (title/effective-artist/album normalized and non-empty, duration
-//! within 2 seconds), minus the fields an item's snapshot never captured
-//! (`track_no`/`disc_no`/`mbid`) -- see that function's doc.
+//! [`ItemRow::recording_id`] becoming `None`. When the track is found again,
+//! by [`crate::library::Library`] after a scan, `recording_id` is filled back
+//! in across every table that carries one: how it is recognized is in
+//! [`crate::identity`].
 //!
 //! **Dirty is a property of state, not of a log of actions.** The worktree
 //! is dirty exactly when its materialized item list differs (by `item_id`
@@ -51,9 +47,7 @@
 //! [`is_dirty`]. Every `worktree_*` mutator still appends to the
 //! `worktree_pending_op` table as it goes (an unnormalized, raw record of
 //! what was actually called, in order), but that log is never consulted to
-//! decide dirtiness or to decide what `commit()` persists -- only
-//! [`relink_orphaned_items`] reads it (to relink items an in-progress
-//! session already touched). `commit()` instead *diffs* the worktree's
+//! decide dirtiness or to decide what `commit()` persists. `commit()` instead *diffs* the worktree's
 //! current state against its base commit's state ([`compute_net_ops`]) to
 //! get the **net** insert/remove/move operations, so e.g. inserting an
 //! item and then removing it again nets to nothing, a move that ends up
@@ -117,6 +111,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 
 use crate::history::TimeRange;
+use crate::identity;
 use crate::normalize;
 use crate::now_unix_ms;
 use crate::ulid;
@@ -231,6 +226,9 @@ pub struct ItemRow {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub duration_ms: Option<i64>,
+    /// What to ask [`crate::library::Library`] for the candidates of an
+    /// unavailable item with. Items of the same track share it.
+    pub identity_id: Option<String>,
     /// `recording_id.is_some()`, kept as its own field so callers (and the
     /// `core-ffi`/Kotlin side) don't need to re-derive it.
     pub available: bool,
@@ -437,8 +435,8 @@ impl OpKind {
 }
 
 /// One operation: either a raw, unnormalized action about to be appended to
-/// `worktree_pending_op` (an audit trail each `worktree_*` mutator writes,
-/// consulted only for [`relink_orphaned_items`] -- see the module doc), or
+/// `worktree_pending_op` (an audit trail each `worktree_*` mutator writes --
+/// see the module doc), or
 /// one of the normalized **net** operations [`compute_net_ops`] produces,
 /// which is what actually gets persisted to `playlist_operation` on
 /// commit. `recording_id`/`title`/`artist`/`album`/`duration_ms` are only
@@ -449,6 +447,7 @@ struct PendingOp {
     item_id: String,
     after_item_id: Option<String>,
     recording_id: Option<String>,
+    identity_id: Option<String>,
     title: Option<String>,
     artist: Option<String>,
     album: Option<String>,
@@ -525,6 +524,7 @@ impl PlaylistStore for SqlitePlaylistStore {
             } else {
                 let (title, artist, album, duration_ms) =
                     fetch_recording_snapshot(&tx, recording_id)?;
+                let identity_id = identity::identity_for(&tx, recording_id)?;
                 let item_id = ulid::new_ulid();
                 append_pending_op(
                     &tx,
@@ -533,6 +533,7 @@ impl PlaylistStore for SqlitePlaylistStore {
                         item_id: item_id.clone(),
                         after_item_id: previous.clone(),
                         recording_id: Some(recording_id.clone()),
+                        identity_id: identity_id.clone(),
                         title: Some(title.clone()),
                         artist: artist.clone(),
                         album: album.clone(),
@@ -543,6 +544,7 @@ impl PlaylistStore for SqlitePlaylistStore {
                     available: true,
                     item_id,
                     recording_id: Some(recording_id.clone()),
+                    identity_id: identity_id.clone(),
                     title,
                     artist,
                     album,
@@ -616,6 +618,7 @@ impl PlaylistStore for SqlitePlaylistStore {
                 item_id: item_id.to_string(),
                 after_item_id,
                 recording_id: None,
+                identity_id: None,
                 title: None,
                 artist: None,
                 album: None,
@@ -1061,6 +1064,7 @@ fn item_row_from_row(row: &Row<'_>) -> rusqlite::Result<ItemRow> {
         available: recording_id.is_some(),
         item_id: row.get("item_id")?,
         recording_id,
+        identity_id: row.get("identity_id")?,
         title: row.get("title")?,
         artist: row.get("artist")?,
         album: row.get("album")?,
@@ -1070,7 +1074,7 @@ fn item_row_from_row(row: &Row<'_>) -> rusqlite::Result<ItemRow> {
 
 fn load_worktree_items(conn: &Connection) -> Result<Vec<ItemRow>> {
     let mut statement = conn.prepare(
-        "SELECT item_id, recording_id, title, artist, album, duration_ms
+        "SELECT item_id, recording_id, identity_id, title, artist, album, duration_ms
          FROM worktree_item ORDER BY position",
     )?;
     let rows = statement
@@ -1081,7 +1085,7 @@ fn load_worktree_items(conn: &Connection) -> Result<Vec<ItemRow>> {
 
 fn load_commit_items(conn: &Connection, commit_id: &str) -> Result<Vec<ItemRow>> {
     let mut statement = conn.prepare(
-        "SELECT item_id, recording_id, title, artist, album, duration_ms
+        "SELECT item_id, recording_id, identity_id, title, artist, album, duration_ms
          FROM playlist_commit_item WHERE commit_id = ?1 ORDER BY position",
     )?;
     let rows = statement
@@ -1094,8 +1098,9 @@ fn rewrite_worktree_items(tx: &Transaction, items: &[ItemRow]) -> Result<()> {
     tx.execute("DELETE FROM worktree_item", [])?;
     for (position, item) in items.iter().enumerate() {
         tx.execute(
-            "INSERT INTO worktree_item (position, item_id, recording_id, title, artist, album, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO worktree_item
+                (position, item_id, recording_id, title, artist, album, duration_ms, identity_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![
                 position as i64,
                 item.item_id,
@@ -1104,6 +1109,7 @@ fn rewrite_worktree_items(tx: &Transaction, items: &[ItemRow]) -> Result<()> {
                 item.artist,
                 item.album,
                 item.duration_ms,
+                item.identity_id,
             ],
         )?;
     }
@@ -1114,8 +1120,9 @@ fn write_commit_items(tx: &Transaction, commit_id: &str, items: &[ItemRow]) -> R
     for (position, item) in items.iter().enumerate() {
         tx.execute(
             "INSERT INTO playlist_commit_item
-                (commit_id, position, item_id, recording_id, title, artist, album, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (commit_id, position, item_id, recording_id, title, artist, album, duration_ms,
+                 identity_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             rusqlite::params![
                 commit_id,
                 position as i64,
@@ -1125,6 +1132,7 @@ fn write_commit_items(tx: &Transaction, commit_id: &str, items: &[ItemRow]) -> R
                 item.artist,
                 item.album,
                 item.duration_ms,
+                item.identity_id,
             ],
         )?;
     }
@@ -1134,8 +1142,8 @@ fn write_commit_items(tx: &Transaction, commit_id: &str, items: &[ItemRow]) -> R
 fn append_pending_op(tx: &Transaction, op: &PendingOp) -> Result<()> {
     tx.execute(
         "INSERT INTO worktree_pending_op
-            (kind, item_id, after_item_id, recording_id, title, artist, album, duration_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (kind, item_id, after_item_id, recording_id, title, artist, album, duration_ms, identity_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         rusqlite::params![
             op.kind.as_db_str(),
             op.item_id,
@@ -1145,6 +1153,7 @@ fn append_pending_op(tx: &Transaction, op: &PendingOp) -> Result<()> {
             op.artist,
             op.album,
             op.duration_ms,
+            op.identity_id,
         ],
     )?;
     Ok(())
@@ -1196,6 +1205,7 @@ fn insert_recordings(
 
     for (offset, recording_id) in recording_ids.iter().enumerate() {
         let (title, artist, album, duration_ms) = fetch_recording_snapshot(conn, recording_id)?;
+        let identity_id = identity::identity_for(conn, recording_id)?;
         let item_id = ulid::new_ulid();
 
         ops.push(PendingOp {
@@ -1203,6 +1213,7 @@ fn insert_recordings(
             item_id: item_id.clone(),
             after_item_id: cursor.clone(),
             recording_id: Some(recording_id.clone()),
+            identity_id: identity_id.clone(),
             title: Some(title.clone()),
             artist: artist.clone(),
             album: album.clone(),
@@ -1215,6 +1226,7 @@ fn insert_recordings(
                 available: true,
                 item_id: item_id.clone(),
                 recording_id: Some(recording_id.clone()),
+                identity_id: identity_id.clone(),
                 title,
                 artist,
                 album,
@@ -1266,6 +1278,7 @@ fn compute_net_ops(base: &[ItemRow], current: &[ItemRow]) -> Vec<PendingOp> {
                 item_id: item.item_id.clone(),
                 after_item_id: previous.clone(),
                 recording_id: item.recording_id.clone(),
+                identity_id: item.identity_id.clone(),
                 title: Some(item.title.clone()),
                 artist: item.artist.clone(),
                 album: item.album.clone(),
@@ -1277,6 +1290,7 @@ fn compute_net_ops(base: &[ItemRow], current: &[ItemRow]) -> Vec<PendingOp> {
                 item_id: item.item_id.clone(),
                 after_item_id: previous.clone(),
                 recording_id: None,
+                identity_id: None,
                 title: None,
                 artist: None,
                 album: None,
@@ -1295,6 +1309,7 @@ fn remove_op(item_id: &str) -> PendingOp {
         item_id: item_id.to_string(),
         after_item_id: None,
         recording_id: None,
+        identity_id: None,
         title: None,
         artist: None,
         album: None,
@@ -1340,8 +1355,9 @@ fn create_commit_row(
     for (seq, op) in ops.iter().enumerate() {
         tx.execute(
             "INSERT INTO playlist_operation
-                (commit_id, seq, kind, item_id, after_item_id, recording_id, title, artist, album, duration_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (commit_id, seq, kind, item_id, after_item_id, recording_id, title, artist, album,
+                 duration_ms, identity_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             rusqlite::params![
                 commit_id,
                 seq as i64,
@@ -1353,6 +1369,7 @@ fn create_commit_row(
                 op.artist,
                 op.album,
                 op.duration_ms,
+                op.identity_id,
             ],
         )?;
     }
@@ -1601,111 +1618,4 @@ fn diff_items(items_a: Vec<ItemRow>, items_b: Vec<ItemRow>, same_history: bool) 
     }
 
     Diff { lines, unchanged }
-}
-
-/// The tables that carry a `recording_id` + snapshot and can have items
-/// orphaned by a recording leaving the library -- see
-/// [`relink_orphaned_items`].
-const TABLES_WITH_RECORDING_SNAPSHOTS: &[&str] = &[
-    "worktree_item",
-    "playlist_commit_item",
-    "playlist_operation",
-    "worktree_pending_op",
-];
-
-/// Re-links items whose `recording_id` was cleared (the recording they
-/// pointed at left the library, via the `ON DELETE SET NULL` on
-/// `recording_id` -- see `migrations/0002_playlists.sql`) to a recording
-/// that has (re)appeared and matches their insertion-time snapshot. Called
-/// by [`crate::library::Library::finish_scan`], inside its own
-/// transaction, right after it has settled which recordings exist for that
-/// scan -- "a step called by it", per the module doc, so that
-/// `library::mod` never needs to know these tables exist.
-///
-/// The match is the same conservative rule as the Library's own
-/// cross-source dedup (title, effective artist, and album, normalized and
-/// non-empty; duration within 2 seconds) -- but **not** identical: an
-/// item's snapshot only ever captured `title`/`artist`/`album`/
-/// `duration_ms` (see [`insert_recordings`]), never `track_no`/`disc_no`/
-/// `mbid`, so those simply aren't part of this match (there is nothing on
-/// the item side to compare them against). A match is necessarily looser
-/// than the Library's, which does have those fields on both sides.
-///
-/// Returns how many items were relinked, across all four tables, for
-/// [`crate::library::ScanSummary::relinked`].
-pub(crate) fn relink_orphaned_items(tx: &Transaction) -> rusqlite::Result<u32> {
-    let mut relinked = 0u32;
-    for table in TABLES_WITH_RECORDING_SNAPSHOTS {
-        relinked += relink_orphans_in(tx, table)?;
-    }
-    Ok(relinked)
-}
-
-fn relink_orphans_in(tx: &Transaction, table: &str) -> rusqlite::Result<u32> {
-    // `title IS NOT NULL` doubles as "this row actually carries a
-    // snapshot": on playlist_operation/worktree_pending_op, remove/move
-    // rows always have a NULL title (and recording_id), so this excludes
-    // them without needing to check `kind` separately.
-    /// `(rowid, title, artist, album, duration_ms)` of one candidate row.
-    type OrphanRow = (i64, String, Option<String>, Option<String>, Option<i64>);
-
-    let orphans: Vec<OrphanRow> = {
-        let mut statement = tx.prepare(&format!(
-            "SELECT rowid, title, artist, album, duration_ms FROM {table}
-             WHERE recording_id IS NULL AND title IS NOT NULL"
-        ))?;
-        statement
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    let mut relinked = 0u32;
-    for (rowid, title, artist, album, duration_ms) in orphans {
-        let title_sort = normalize::sort_key(&title);
-        let artist_sort = artist
-            .as_deref()
-            .map(normalize::sort_key)
-            .unwrap_or_default();
-        let album_sort = album
-            .as_deref()
-            .map(normalize::sort_key)
-            .unwrap_or_default();
-        if title_sort.is_empty() || artist_sort.is_empty() || album_sort.is_empty() {
-            // An untagged/sparsely-tagged track never relinks -- same
-            // conservative stance as the Library's own dedup never
-            // matching on NULL/empty fields.
-            continue;
-        }
-        let Some(duration_ms) = duration_ms else {
-            continue;
-        };
-
-        let matched: Option<String> = tx
-            .query_row(
-                "SELECT id FROM recording
-                 WHERE title_sort = ?1 AND effective_artist_sort = ?2 AND album_sort = ?3
-                   AND duration_ms IS NOT NULL AND ABS(duration_ms - ?4) <= 2000
-                 ORDER BY id LIMIT 1",
-                (&title_sort, &artist_sort, &album_sort, duration_ms),
-                |row| row.get(0),
-            )
-            .optional()?;
-
-        if let Some(recording_id) = matched {
-            tx.execute(
-                &format!("UPDATE {table} SET recording_id = ?1 WHERE rowid = ?2"),
-                (recording_id, rowid),
-            )?;
-            relinked += 1;
-        }
-    }
-    Ok(relinked)
 }
