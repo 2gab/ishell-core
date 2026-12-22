@@ -25,7 +25,8 @@ use rusqlite::{Connection, OptionalExtension, Params};
 
 use crate::library::PREFERRED_LOCATION_ORDER_BY;
 use crate::ulid;
-pub(crate) use relink::relink_missing;
+pub use relink::RelinkReason;
+pub(crate) use relink::{candidate_counts, candidates, relink, relink_missing};
 pub(crate) use traits::{Change, Traits, agree, clean_id};
 
 /// Everything an identity keeps, in the order of [`COLUMNS`], for the

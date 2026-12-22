@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{Connection, Params, Row, Transaction};
+use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction};
 
 use super::traits::{Traits, agree, clean_id};
 use crate::library::SourceKind;
@@ -33,6 +33,21 @@ const ITEM_TABLES: &[&str] = &[
     "playlist_commit_item",
     "playlist_operation",
 ];
+
+/// Why a recording may be the track that is gone, the strongest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelinkReason {
+    Mbid,
+    AudioHash,
+    /// Title, artist, album and length, all of them.
+    Tags,
+    /// Where it was, with the size it had.
+    Place,
+    /// Only the title, with nothing against it in the length.
+    Title,
+    /// Only the name of the file and the length.
+    FileName,
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Outcome {
@@ -66,12 +81,14 @@ struct Present {
     file: File,
 }
 
+const GONE: &str = "recording_id IS NULL";
+
 /// The files of the library by [`File::name`].
 type Files = HashMap<String, Vec<Present>>;
 
 struct Found {
     /// What fits, the best first.
-    candidates: Vec<String>,
+    candidates: Vec<(String, RelinkReason)>,
     /// The one there is no doubt about.
     certain: Option<String>,
 }
@@ -139,9 +156,14 @@ fn percent_decoded(uri: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn missing(conn: &Connection) -> rusqlite::Result<Vec<Missing>> {
-    conn.prepare("SELECT * FROM track_identity WHERE recording_id IS NULL")?
-        .query_map([], |row| {
+/// The tracks that `condition` selects.
+fn identities(
+    conn: &Connection,
+    condition: &str,
+    params: impl Params,
+) -> rusqlite::Result<Vec<Missing>> {
+    conn.prepare(&format!("SELECT * FROM track_identity WHERE {condition}"))?
+        .query_map(params, |row| {
             Ok(Missing {
                 id: row.get("id")?,
                 traits: Traits::from_row(row)?,
@@ -189,10 +211,10 @@ fn recordings(
 }
 
 fn find(conn: &Connection, gone: &Missing, files: &Files) -> rusqlite::Result<Found> {
-    let mut candidates: Vec<String> = Vec::new();
-    let mut add = |id: &String| {
-        if !candidates.contains(id) {
-            candidates.push(id.clone());
+    let mut candidates: Vec<(String, RelinkReason)> = Vec::new();
+    let mut add = |id: &String, reason| {
+        if !candidates.iter().any(|(known, _)| known == id) {
+            candidates.push((id.clone(), reason));
         }
     };
     let mut certain: Option<String> = None;
@@ -210,7 +232,10 @@ fn find(conn: &Connection, gone: &Missing, files: &Files) -> rusqlite::Result<Fo
         )?,
         None => Vec::new(),
     };
-    for layer in [&same_mbid, &same_hash] {
+    for (layer, reason) in [
+        (&same_mbid, RelinkReason::Mbid),
+        (&same_hash, RelinkReason::AudioHash),
+    ] {
         // All of them are the same music: any will do, but rather the one
         // that is most like what was there.
         let mut layer: Vec<_> = layer
@@ -230,7 +255,7 @@ fn find(conn: &Connection, gone: &Missing, files: &Files) -> rusqlite::Result<Fo
             })
             .collect();
         layer.sort();
-        layer.iter().for_each(|(.., id)| add(id));
+        layer.iter().for_each(|(.., id)| add(id, reason));
         if let Some((suspicious, .., id)) = layer.first()
             && certain.is_none()
             && !doubt
@@ -262,7 +287,7 @@ fn find(conn: &Connection, gone: &Missing, files: &Files) -> rusqlite::Result<Fo
         .filter(|(_, traits)| gone.traits.close_to(traits) != Some(false))
         .partition(|(_, traits)| gone.traits.same_tags(traits));
     let same_tags: Vec<String> = same_tags.into_iter().map(|(id, _)| id).collect();
-    same_tags.iter().for_each(&mut add);
+    same_tags.iter().for_each(|id| add(id, RelinkReason::Tags));
     decide(&same_tags);
 
     let mut same_place = Vec::new();
@@ -289,11 +314,17 @@ fn find(conn: &Connection, gone: &Missing, files: &Files) -> rusqlite::Result<Fo
     }
     same_place.sort();
     same_place.dedup();
-    same_place.iter().for_each(&mut add);
+    same_place
+        .iter()
+        .for_each(|id| add(id, RelinkReason::Place));
     decide(&same_place);
 
-    similar.iter().for_each(|(id, _)| add(id));
-    same_name.iter().for_each(&mut add);
+    similar
+        .iter()
+        .for_each(|(id, _)| add(id, RelinkReason::Title));
+    same_name
+        .iter()
+        .for_each(|id| add(id, RelinkReason::FileName));
     Ok(Found {
         candidates,
         certain,
@@ -339,7 +370,7 @@ fn missed(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
 /// called whenever that changes, in the same transaction.
 pub(crate) fn relink_missing(tx: &Transaction<'_>) -> rusqlite::Result<Outcome> {
     let mut outcome = Outcome::default();
-    let missing = missing(tx)?;
+    let missing = identities(tx, GONE, [])?;
     if missing.is_empty() {
         return Ok(outcome);
     }
@@ -354,4 +385,61 @@ pub(crate) fn relink_missing(tx: &Transaction<'_>) -> rusqlite::Result<Outcome> 
         }
     }
     Ok(outcome)
+}
+
+/// What may be the track of an identity, the best first; `None` if there is
+/// no such identity.
+pub(crate) fn candidates(
+    conn: &Connection,
+    identity_id: &str,
+) -> rusqlite::Result<Option<Vec<(String, RelinkReason)>>> {
+    let known = identities(conn, "id = ?1", [identity_id])?;
+    let Some(gone) = known.first() else {
+        return Ok(None);
+    };
+    Ok(Some(find(conn, gone, &files(conn)?)?.candidates))
+}
+
+/// How many candidates each track that is gone has.
+pub(crate) fn candidate_counts(conn: &Connection) -> rusqlite::Result<HashMap<String, u32>> {
+    let files = files(conn)?;
+    identities(conn, GONE, [])?
+        .into_iter()
+        .map(|gone| {
+            let count = find(conn, &gone, &files)?.candidates.len() as u32;
+            Ok((gone.id, count))
+        })
+        .collect()
+}
+
+/// Gives a track the recording the user chose, whether it had one or not.
+/// Returns as [`attach`] does; `None` if there is no such identity.
+///
+/// From here on the track is what was chosen. Nothing of what it was stays,
+/// or the next time it goes missing the old evidence would undo the choice.
+pub(crate) fn relink(
+    tx: &Transaction<'_>,
+    identity_id: &str,
+    recording_id: &str,
+) -> rusqlite::Result<Option<u32>> {
+    let known = tx
+        .query_row(
+            "UPDATE track_identity SET recording_id = NULL, mbid = NULL, audio_hash = NULL
+             WHERE id = ?1 RETURNING id",
+            [identity_id],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if known.is_none() {
+        return Ok(None);
+    }
+    for table in ITEM_TABLES.iter().chain(&["play"]) {
+        tx.execute(
+            &format!("UPDATE {table} SET recording_id = NULL WHERE identity_id = ?1"),
+            [identity_id],
+        )?;
+    }
+    let rows = attach(tx, identity_id, recording_id)?;
+    super::refresh(tx, "SELECT ?1", [recording_id])?;
+    Ok(Some(rows))
 }

@@ -76,6 +76,33 @@ impl From<rusqlite::Error> for LibraryError {
 
 type Result<T> = std::result::Result<T, LibraryError>;
 
+pub use crate::identity::RelinkReason;
+
+/// A track that playlists, the queue or the history refer to and that is not
+/// in the library, for [`Library::missing_tracks`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MissingTrack {
+    pub identity_id: String,
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub duration_ms: Option<i64>,
+    /// Where it was: a path if there is one, else a uri.
+    pub place: Option<String>,
+    pub in_queue: bool,
+    /// How many playlists have it now; older commits don't count.
+    pub playlists: u32,
+    pub plays: u32,
+    /// How many [`Library::relink_candidates`] it has.
+    pub candidates: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelinkCandidate {
+    pub track: TrackRow,
+    pub reason: RelinkReason,
+}
+
 /// The newest database schema this version reads, and the one it writes: for
 /// apps to tell whether they can import a database.
 pub fn schema_version() -> u32 {
@@ -301,6 +328,16 @@ fn track_row_from_sql(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
         updated_at: row.get("updated_at")?,
         uri: row.get("uri")?,
     })
+}
+
+fn track_by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<TrackRow>> {
+    conn.prepare_cached(&format!(
+        "SELECT r.*, (SELECT l.uri FROM location l JOIN source s ON s.id = l.source_id
+                      WHERE l.recording_id = r.id {PREFERRED_LOCATION_ORDER_BY} LIMIT 1) AS uri
+         FROM recording r WHERE r.id = ?1"
+    ))?
+    .query_row([id], track_row_from_sql)
+    .optional()
 }
 
 const FILE_SELECT: &str = "SELECT l.recording_id, r.title, l.uri, l.path, l.size, l.mtime, \
@@ -530,6 +567,95 @@ impl Library {
         Ok(outcome.relinked)
     }
 
+    /// Everything that is missing: first what the queue and the playlists
+    /// have now, by title, then what is only in older commits or in the
+    /// history.
+    pub fn missing_tracks(&self) -> Result<Vec<MissingTrack>> {
+        let conn = self.conn.lock().unwrap();
+        let candidates = identity::candidate_counts(&conn)?;
+        let mut tracks = conn
+            .prepare(
+                "WITH queued AS (
+                    SELECT DISTINCT identity_id FROM worktree_item WHERE recording_id IS NULL
+                 ), listed AS (
+                    SELECT i.identity_id, COUNT(DISTINCT p.id) AS playlists
+                    FROM playlist p JOIN playlist_commit_item i ON i.commit_id = p.head_commit_id
+                    WHERE i.recording_id IS NULL GROUP BY i.identity_id
+                 ), played AS (
+                    SELECT identity_id, COUNT(*) AS plays FROM play
+                    WHERE recording_id IS NULL GROUP BY identity_id
+                 ), committed AS (
+                    SELECT DISTINCT identity_id FROM playlist_commit_item
+                    WHERE recording_id IS NULL
+                 )
+                 SELECT t.id, t.title, COALESCE(t.artist, t.album_artist) AS artist, t.album,
+                        t.duration_ms, COALESCE(t.path, t.uri) AS place,
+                        queued.identity_id IS NOT NULL AS in_queue,
+                        COALESCE(playlists, 0) AS playlists, COALESCE(plays, 0) AS plays
+                 FROM track_identity t
+                 LEFT JOIN queued ON queued.identity_id = t.id
+                 LEFT JOIN listed ON listed.identity_id = t.id
+                 LEFT JOIN played ON played.identity_id = t.id
+                 LEFT JOIN committed ON committed.identity_id = t.id
+                 WHERE t.recording_id IS NULL
+                   AND COALESCE(queued.identity_id, listed.identity_id, played.identity_id,
+                                committed.identity_id) IS NOT NULL",
+            )?
+            .query_map([], |row| {
+                let identity_id: String = row.get("id")?;
+                Ok(MissingTrack {
+                    title: row.get("title")?,
+                    artist: row.get("artist")?,
+                    album: row.get("album")?,
+                    duration_ms: row.get("duration_ms")?,
+                    place: row.get("place")?,
+                    in_queue: row.get("in_queue")?,
+                    playlists: row.get("playlists")?,
+                    plays: row.get("plays")?,
+                    candidates: candidates.get(&identity_id).copied().unwrap_or(0),
+                    identity_id,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tracks.sort_by_cached_key(|track| {
+            let only_past = !track.in_queue && track.playlists == 0;
+            let title = normalize::sort_key(&track.title);
+            (only_past, title, track.identity_id.clone())
+        });
+        Ok(tracks)
+    }
+
+    /// What in the library may be the track of an item
+    /// ([`crate::playlist::ItemRow::identity_id`]), the most likely first.
+    /// Empty if nothing is, or if there is no such identity.
+    pub fn relink_candidates(&self, identity_id: &str) -> Result<Vec<RelinkCandidate>> {
+        let conn = self.conn.lock().unwrap();
+        let mut found = Vec::new();
+        for (id, reason) in identity::candidates(&conn, identity_id)?.unwrap_or_default() {
+            if let Some(track) = track_by_id(&conn, &id)? {
+                found.push(RelinkCandidate { track, reason });
+            }
+        }
+        Ok(found)
+    }
+
+    /// Makes every item and play of an identity be of `recording_id`, in
+    /// every commit, without making a new one. Any recording will do, not
+    /// only a candidate, and it can be done again if it was the wrong one.
+    /// Returns how many playlist items, counted as in
+    /// [`ScanSummary::relinked`].
+    pub fn relink(&self, identity_id: &str, recording_id: &str) -> Result<u32> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        if track_by_id(&tx, recording_id)?.is_none() {
+            return Err(LibraryError::Database("no such recording".to_string()));
+        }
+        let rows = identity::relink(&tx, identity_id, recording_id)?
+            .ok_or_else(|| LibraryError::Database("no such track identity".to_string()))?;
+        tx.commit()?;
+        Ok(rows)
+    }
+
     pub fn artists(&self) -> Result<Vec<ArtistRow>> {
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare(
@@ -597,18 +723,7 @@ impl Library {
 
     pub fn track(&self, id: &str) -> Result<Option<TrackRow>> {
         let conn = self.conn.lock().unwrap();
-        let row = conn
-            .query_row(
-                &format!(
-                    "SELECT r.*, (SELECT l.uri FROM location l JOIN source s ON s.id = l.source_id
-                                  WHERE l.recording_id = r.id {PREFERRED_LOCATION_ORDER_BY} LIMIT 1) AS uri
-                     FROM recording r WHERE r.id = ?1"
-                ),
-                [id],
-                track_row_from_sql,
-            )
-            .optional()?;
-        Ok(row)
+        Ok(track_by_id(&conn, id)?)
     }
 
     /// All of a recording's locations, preferred one first (see

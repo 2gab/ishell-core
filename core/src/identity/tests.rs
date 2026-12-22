@@ -2,7 +2,8 @@
 
 use crate::history::{EndReason, ListeningHistory, PlayRecord, TimeRange};
 use crate::library::{
-    FileDetails, Library, ScanSummary, ScannedTrack, SourceDescriptor, SourceKind,
+    FileDetails, Library, LibraryError, RelinkReason, ScanSummary, ScannedTrack, SourceDescriptor,
+    SourceKind,
 };
 use crate::playlist::{ItemRow, PlaylistSource, PlaylistStore, SqlitePlaylistStore};
 
@@ -838,4 +839,146 @@ fn a_media_store_path_is_a_place() {
     phone(&[]);
     phone(&[untagged("content://media/90")]);
     assert!(bench.items()[0].available);
+}
+
+// --- by hand ---------------------------------------------------------------------
+
+#[test]
+fn candidates_come_with_the_reason_and_the_best_first() {
+    let before = edited(farol("/music/a.flac"), |t| {
+        (t.mbid, t.audio_hash) = (text("mb-1"), text("a1:11"));
+    });
+    let short = |t: &mut ScannedTrack| t.duration_ms = Some(100_000);
+    let other = |uri: &str| edited(neblina(uri), short);
+    let (bench, summary) = Bench::replaced(
+        before,
+        &[
+            edited(neblina("/music/x/a.mp3"), |t| t.duration_ms = Some(200_000)),
+            edited(farol("/music/1.flac"), |t| t.album = text("Coletânea")),
+            farol("/music/2.flac"),
+            hashed(other("/music/3.flac"), "a1:11"),
+            edited(other("/music/4.flac"), |t| t.mbid = text("mb-1")),
+            other("/music/5.flac"),
+        ],
+    );
+    assert_eq!((summary.relinked, summary.doubtful), (0, 1));
+    let identity = bench.items()[0].identity_id.clone().unwrap();
+    let candidates = bench.lib.relink_candidates(&identity).unwrap();
+    let found: Vec<_> = candidates
+        .iter()
+        .map(|candidate| (candidate.track.uri.as_str(), candidate.reason))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("/music/4.flac", RelinkReason::Mbid),
+            ("/music/3.flac", RelinkReason::AudioHash),
+            ("/music/2.flac", RelinkReason::Tags),
+            ("/music/1.flac", RelinkReason::Title),
+            ("/music/x/a.mp3", RelinkReason::FileName),
+        ]
+    );
+    assert!(bench.lib.relink_candidates("none").unwrap().is_empty());
+}
+
+#[test]
+fn the_user_chooses_and_may_change_their_mind() {
+    let (bench, _) = Bench::replaced(
+        hashed(farol("/music/a.flac"), "a1:11"),
+        &[farol("/music/b.flac"), neblina("/music/c.flac")],
+    );
+    // Found by the tags, but it was not that one.
+    assert!(bench.follows("/music/b.flac"));
+    let identity = bench.items()[0].identity_id.clone().unwrap();
+    let c = bench.at("/music/c.flac");
+    assert_eq!(bench.lib.relink(&identity, &c).unwrap(), 3);
+    assert!(bench.follows("/music/c.flac"));
+    assert_eq!(bench.items()[0].title, "Farol", "its own copy stays");
+    let playlist = bench.store.playlists().unwrap()[0].id.clone();
+    assert_eq!(bench.store.log(&playlist).unwrap().len(), 1, "no commit");
+
+    // The choice holds, even if what was there at first comes back.
+    let first = hashed(farol("/music/a.flac"), "a1:11");
+    bench.scan(std::slice::from_ref(&first));
+    assert!(!bench.items()[0].available);
+    bench.scan(&[first, neblina("/music/d.flac")]);
+    assert!(bench.follows("/music/d.flac"));
+
+    for (identity, recording) in [
+        ("none", bench.at("/music/d.flac")),
+        (&identity, "none".into()),
+    ] {
+        let error = bench.lib.relink(identity, &recording);
+        assert!(matches!(error, Err(LibraryError::Database(_))), "{error:?}");
+    }
+    assert!(bench.follows("/music/d.flac"));
+}
+
+#[test]
+fn changing_a_wrong_relink_leaves_new_items_alone() {
+    let (bench, _) = Bench::replaced(
+        farol("/music/a.flac"),
+        &[farol("/music/b.flac"), neblina("/music/c.flac")],
+    );
+    let old = bench.items()[0].clone();
+    let b = bench.at("/music/b.flac");
+    let after = Some(old.item_id.clone());
+    bench.store.worktree_insert(after, vec![b.clone()]).unwrap();
+    let c = bench.at("/music/c.flac");
+    bench.lib.relink(&old.identity_id.unwrap(), &c).unwrap();
+    let now: Vec<_> = bench
+        .items()
+        .into_iter()
+        .map(|item| item.recording_id)
+        .collect();
+    assert_eq!(now, [Some(c), Some(b)]);
+}
+
+#[test]
+fn what_is_missing_says_where_it_is_missed() {
+    let bench = Bench::new();
+    let cais = |uri: &str| edited(neblina(uri), |t| t.title = "Cais".into());
+    let ressaca = |uri: &str| edited(neblina(uri), |t| t.title = "Ressaca".into());
+    let all = [
+        farol("/music/a.flac"),
+        neblina("/music/b.flac"),
+        cais("/music/c.flac"),
+        ressaca("/music/d.flac"),
+    ];
+    bench.scan(&all);
+    bench.queue(&["/music/b.flac", "/music/a.flac", "/music/c.flac"]);
+    let items = bench.items();
+    // Cais: only in an older commit. Ressaca: only heard, twice.
+    bench.store.worktree_remove(&items[2].item_id).unwrap();
+    bench.store.commit("sem cais").unwrap();
+    bench.play("/music/d.flac");
+    bench.play("/music/d.flac");
+    // Farol: in the playlist, but no longer in the queue.
+    bench.store.worktree_remove(&items[1].item_id).unwrap();
+    assert!(bench.lib.missing_tracks().unwrap().is_empty());
+
+    bench.scan(&[edited(farol("/music/z.flac"), |t| t.album = None)]);
+    let missing = bench.lib.missing_tracks().unwrap();
+    let seen: Vec<_> = missing
+        .iter()
+        .map(|t| {
+            (
+                t.title.as_str(),
+                t.in_queue,
+                t.playlists,
+                t.plays,
+                t.candidates,
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("Farol", false, 1, 0, 1),
+            ("Neblina", true, 1, 0, 0),
+            ("Cais", false, 0, 0, 0),
+            ("Ressaca", false, 0, 2, 0),
+        ]
+    );
+    assert_eq!(missing[0].place.as_deref(), Some("/music/a.flac"));
 }
