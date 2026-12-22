@@ -340,7 +340,8 @@ fn attach(tx: &Transaction<'_>, identity_id: &str, recording_id: &str) -> rusqli
     )?;
     let give = |table: &str| {
         tx.prepare_cached(&format!(
-            "UPDATE {table} SET recording_id = ?1 WHERE identity_id = ?2 AND recording_id IS NULL"
+            "UPDATE {table} SET recording_id = ?1
+             WHERE identity_id = ?2 AND recording_id IS NULL"
         ))?
         .execute((recording_id, identity_id))
     };

@@ -983,3 +983,97 @@ fn what_is_missing_says_where_it_is_missed() {
     );
     assert_eq!(missing[0].place.as_deref(), Some("/music/a.flac"));
 }
+
+// --- load -------------------------------------------------------------------------
+
+#[test]
+#[ignore = "load test: `cargo test --release -p ishell-core -- --ignored --nocapture load_identity`"]
+fn load_identity_10k_tracks_and_500_commits() {
+    use std::time::Instant;
+
+    let path =
+        std::env::temp_dir().join(format!("ishell-load-{}.sqlite3", crate::ulid::new_ulid()));
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    crate::library::migrate_up_to(&conn, 4);
+    // 500 commits, each with one more item than the last: about 125 thousand
+    // rows. And 100 thousand plays.
+    conn.execute_batch(
+        "BEGIN;
+         CREATE TEMP TABLE n (n INTEGER PRIMARY KEY);
+         INSERT INTO n WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 100000)
+             SELECT n FROM c;
+         INSERT INTO source VALUES ('s', 'file', '/music', 0, 1);
+         INSERT INTO recording (id, title, title_sort, artist, artist_sort, album, album_sort,
+             effective_artist, effective_artist_sort, duration_ms, added_at, updated_at)
+         SELECT 'r' || n, 'Faixa ' || n, 'faixa ' || n, 'Lia', 'lia', 'Mar', 'mar', 'Lia', 'lia',
+             200000, 0, 0 FROM n WHERE n <= 10000;
+         INSERT INTO location SELECT 'r' || n, 's', '/music/' || n || '.flac', 1, 1, 1
+             FROM n WHERE n <= 10000;
+         INSERT INTO playlist_commit (id, parent_commit_id, message, created_at, added, removed)
+             SELECT 'c' || n, IIF(n > 1, 'c' || (n - 1), NULL), '', n, 1, 0 FROM n WHERE n <= 500;
+         INSERT INTO playlist_commit_item
+             SELECT 'c' || c.n, i.n, 'i' || i.n, 'r' || i.n, 'Faixa ' || i.n, 'Lia', 'Mar', 200000
+             FROM n c JOIN n i ON i.n <= c.n WHERE c.n <= 500;
+         INSERT INTO playlist VALUES ('p', 'estrada', 'c500', 0, 0);
+         INSERT INTO play SELECT 'y' || n, 'r' || (n % 10000 + 1), n, n + 200000, 200000, 200000,
+             'completed', NULL, 'Faixa', 'faixa', 'Lia', 'lia', 'Mar', 'mar', 200000 FROM n;
+         COMMIT;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let start = Instant::now();
+    let lib = Library::open(path.to_str().unwrap()).unwrap();
+    println!("migration: {:?}", start.elapsed());
+    let store = SqlitePlaylistStore::new(lib.shared_connection());
+    let history = ListeningHistory::new(lib.shared_connection());
+    let bench = Bench {
+        lib,
+        store,
+        history,
+    };
+
+    let file = |n: usize, folder: &str| ScannedTrack {
+        uri: format!("/music/{folder}{n}.flac"),
+        title: format!("Faixa {n}"),
+        artist: text("Lia"),
+        album: text("Mar"),
+        duration_ms: Some(200_000),
+        size: Some(1),
+        mtime: Some(1),
+        ..ScannedTrack::default()
+    };
+    let timed = |what: &str, files: Vec<ScannedTrack>| {
+        let start = Instant::now();
+        let summary = bench.scan(&files);
+        println!("{what}: {:?} {summary:?}", start.elapsed());
+    };
+    timed("nothing new", (1..=10_000).map(|n| file(n, "")).collect());
+    timed(
+        "every file moved",
+        (1..=10_000).map(|n| file(n, "b/")).collect(),
+    );
+    timed(
+        "9000 gone",
+        (9_001..=10_000).map(|n| file(n, "b/")).collect(),
+    );
+    timed(
+        "9000 still gone",
+        (9_001..=10_000).map(|n| file(n, "b/")).collect(),
+    );
+    let start = Instant::now();
+    assert_eq!(bench.lib.missing_tracks().unwrap().len(), 9_000);
+    println!("missing_tracks: {:?}", start.elapsed());
+    timed("back", (1..=10_000).map(|n| file(n, "c/")).collect());
+    assert!(bench.lib.missing_tracks().unwrap().is_empty());
+    let start = Instant::now();
+    let found = bench.lib.search("faixa 99", 50, 0).unwrap().total;
+    println!("search: {:?}", start.elapsed());
+    let expected = (1..=10_000).filter(|n| n.to_string().contains("99"));
+    assert_eq!(found as usize, expected.count());
+
+    drop(bench);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+    }
+}

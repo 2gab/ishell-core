@@ -949,7 +949,9 @@ fn find_dedup_match(
            AND track_no IS ?4 AND disc_no IS ?5
            AND duration_ms IS NOT NULL AND ABS(duration_ms - ?6) <= 2000
            AND (?7 IS NULL OR mbid IS NULL OR mbid = ?7)
-           AND id NOT IN (SELECT recording_id FROM location WHERE source_id = ?8)
+           AND NOT EXISTS (
+               SELECT 1 FROM location WHERE recording_id = recording.id AND source_id = ?8
+           )
          LIMIT 1",
         (
             title_sort,
