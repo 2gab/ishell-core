@@ -4,7 +4,8 @@ use std::io::Cursor;
 
 use ishell_audiohash::{HashError, audio_hash};
 
-const VECTORS: &str = include_str!("../../docs/adr/0002-audio-hash-vectors.txt");
+const ADR_0002: &str = include_str!("../../docs/adr/0002-audio-hash-vectors.txt");
+const ADR_0003: &str = include_str!("../../docs/adr/0003-audio-hash-vectors.txt");
 
 struct Vector {
     name: &'static str,
@@ -13,7 +14,10 @@ struct Vector {
 }
 
 fn vectors() -> Vec<Vector> {
-    let lines = VECTORS.lines().filter(|line| !line.starts_with('#'));
+    let lines = ADR_0002
+        .lines()
+        .chain(ADR_0003.lines())
+        .filter(|line| !line.starts_with('#'));
     lines
         .map(|line| {
             let [name, hash, hex] = line.split(' ').collect::<Vec<_>>()[..] else {
@@ -146,9 +150,9 @@ fn opus(serial: u32, comment: &[u8], audio: &[u8], per_page: usize) -> Vec<u8> {
 }
 
 #[test]
-fn every_vector_of_the_adr() {
+fn every_vector_of_the_adrs() {
     let vectors = vectors();
-    assert_eq!(vectors.len(), 21);
+    assert_eq!(vectors.len(), 21 + 6);
     for vector in vectors {
         match (hash(&vector.file), vector.hash) {
             (Ok(actual), Some(expected)) => assert_eq!(actual, expected, "{}", vector.name),
@@ -292,6 +296,60 @@ fn what_the_adr_does_not_cover_is_refused() {
 }
 
 #[test]
+fn an_ffmpeg_copy_with_new_tags_keeps_the_hash() {
+    for name in ["mp3-lame", "mp3-mpeg2-vbr"] {
+        let before = vector(name);
+        let after = vector(&format!("{name}-after-ffmpeg-copy"));
+        assert!(!before.starts_with(b"ID3") && after.starts_with(b"ID3"));
+        // ffmpeg signs the Info frame that it writes.
+        let signed = |file: &[u8]| file.windows(4).any(|bytes| bytes == b"Lavf");
+        assert!(!signed(&before) && signed(&after), "{name}");
+        assert_eq!(hash(&before).unwrap(), hash(&after).unwrap(), "{name}");
+    }
+}
+
+/// A frame of `size` bytes with `mark` at `at`.
+fn marked(header: [u8; 4], size: usize, mark: &[u8; 4], at: usize) -> Vec<u8> {
+    let mut frame = header.to_vec();
+    frame.resize(size, 0);
+    frame[at..at + 4].copy_from_slice(mark);
+    frame
+}
+
+#[test]
+fn the_xing_frame_is_not_audio() {
+    let audio = mp3(&audio());
+    let expected = hash(&audio).unwrap();
+    for (header, size, at) in [
+        ([0xff, 0xfb, 0x90, 0x00], 417, 36), // MPEG-1, stereo
+        ([0xff, 0xfb, 0x92, 0xc0], 418, 21), // MPEG-1, mono, padded
+        ([0xff, 0xfa, 0x90, 0x00], 417, 36), // with a CRC
+        ([0xff, 0xfa, 0x90, 0x00], 417, 38), // with a CRC, counted
+        ([0xff, 0xf3, 0x80, 0x00], 208, 21), // MPEG-2, stereo
+        ([0xff, 0xf3, 0x80, 0xc0], 208, 13), // MPEG-2, mono
+        ([0xff, 0xe3, 0x88, 0xc0], 576, 13), // MPEG-2.5, mono
+    ] {
+        for mark in [b"Xing", b"Info"] {
+            let file = [marked(header, size, mark, at), audio.clone()].concat();
+            assert_eq!(hash(&file).unwrap(), expected, "{header:x?} at {at}");
+        }
+        // Anywhere else, it is just audio.
+        let file = [marked(header, size, b"Xing", at + 1), audio.clone()].concat();
+        assert_ne!(hash(&file).unwrap(), expected);
+    }
+
+    let stereo = [0xff, 0xfb, 0x90, 0x00];
+    let index = marked(stereo, 417, b"Info", 36);
+    assert_fails!(index, HashError::NoAudio);
+    assert_fails!(index[..400], HashError::Truncated);
+    // Only the first frame can be one.
+    let second = [audio.clone(), index].concat();
+    assert_ne!(hash(&second).unwrap(), expected);
+    let fraunhofer = [marked(stereo, 417, b"VBRI", 36), audio].concat();
+    assert_fails!(fraunhofer, HashError::Unsupported);
+}
+
+#[test]
 fn mp3_with_bytes_before_the_first_frame() {
     // 128 kbit/s at 44.1 kHz: 417 bytes a frame.
     let mut frame = vec![0xff, 0xfb, 0x90, 0x00];
@@ -299,6 +357,9 @@ fn mp3_with_bytes_before_the_first_frame() {
     let frames = frame.repeat(4);
     let padded = [vec![0; 2000], frames.clone()].concat();
     assert_ne!(hash(&padded).unwrap(), hash(&frames).unwrap());
+    let index = marked([0xff, 0xfb, 0x90, 0x00], 417, b"Info", 36);
+    let indexed = [vec![0; 2000], index, frames.clone()].concat();
+    assert_eq!(hash(&indexed).unwrap(), hash(&padded).unwrap());
     assert_eq!(
         hash(&[id3v2(b"x"), padded.clone()].concat()).unwrap(),
         hash(&padded).unwrap()

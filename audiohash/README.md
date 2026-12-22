@@ -6,13 +6,15 @@ the audio bytes, in hex. ishell uses it to find a track again after its file was
 or retagged, on the phone and on the PC. This is the only implementation, so both always agree.
 
 It reads the structure of the file and decodes nothing. The definition is
-[ADR 0002](../docs/adr/0002-track-identity.md), with test vectors; what this crate refuses is in
-[ADR 0003](../docs/adr/0003-audio-hash-clarifications.md).
+[ADR 0002](../docs/adr/0002-track-identity.md), as changed by
+[ADR 0003](../docs/adr/0003-audio-hash-clarifications.md), which also lists what is refused. Both
+have test vectors.
 
 | Format | What is hashed |
 |---|---|
-| MP3, AAC (ADTS) | the file without its leading and trailing tags |
-| FLAC | the same, from the first frame on |
+| AAC (ADTS) | the file without its leading and trailing tags |
+| MP3 | the same, without the Xing/Info frame |
+| FLAC | the same as AAC, from the first frame on |
 | Ogg (Vorbis, Opus, FLAC) | the audio packets, without the pages |
 | MP4, M4A | every top-level `mdat` |
 | WAV, RF64 | the `data` chunk |
@@ -55,6 +57,6 @@ The app keeps ownership of the descriptor. A pipe, which some cloud providers re
 
 - MP3, AAC and FLAC do not say where their audio ends. If one is cut in the middle of the audio,
   it still gets a hash, but a different one from the whole file.
-- The Xing/Info frame of an MP3 counts as audio. Tag editors leave it alone, but
-  `ffmpeg -c copy` writes a new one, and the hash changes.
+- `ffmpeg -c copy` keeps the hash of an MP3, unless there are stray bytes before its first frame:
+  ffmpeg drops them, and the hash changes.
 - Converting to another format, or encoding again, changes the hash.
