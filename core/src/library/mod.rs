@@ -97,6 +97,14 @@ pub struct MissingTrack {
     pub candidates: u32,
 }
 
+/// A page of what [`Library::search`] found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchResult {
+    /// How many there are in all pages.
+    pub total: u32,
+    pub tracks: Vec<TrackRow>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RelinkCandidate {
     pub track: TrackRow,
@@ -217,7 +225,8 @@ pub struct ScannedTrack {
     pub genres: Option<Vec<String>>,
 }
 
-/// A file of a source, for [`Library::files_needing_details`].
+/// A file of a source, for [`Library::files`] and
+/// [`Library::files_needing_details`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileRow {
     pub recording_id: String,
@@ -386,6 +395,15 @@ fn track_by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<TrackRow>
         .optional()
 }
 
+fn source_row_from_sql(row: &Row<'_>) -> rusqlite::Result<SourceRow> {
+    Ok(SourceRow {
+        id: row.get(0)?,
+        kind: SourceKind::from_db_str(&row.get::<_, String>(1)?),
+        root: row.get(2)?,
+        added_at: row.get(3)?,
+    })
+}
+
 const FILE_SELECT: &str = "SELECT l.recording_id, r.title, l.uri, l.path, l.size, l.mtime, \
      l.audio_hash, l.details_at IS NOT NULL AS has_details \
      FROM location l JOIN recording r ON r.id = l.recording_id";
@@ -463,6 +481,28 @@ impl Library {
     /// only so sibling modules in `core` can share one connection.
     pub fn shared_connection(&self) -> Arc<Mutex<Connection>> {
         self.conn.clone()
+    }
+
+    /// Adds a source without scanning it; if it is already there, nothing
+    /// changes.
+    pub fn add_source(&self, source: SourceDescriptor) -> Result<SourceRow> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO source (id, kind, root, added_at, scan_seq) VALUES (?1, ?2, ?3, ?4, 0)
+             ON CONFLICT (kind, root) DO NOTHING",
+            (
+                ulid::new_ulid(),
+                source.kind.as_db_str(),
+                &source.root,
+                now_unix_ms(),
+            ),
+        )?;
+        let row = conn.query_row(
+            "SELECT id, kind, root, added_at FROM source WHERE kind = ?1 AND root = ?2",
+            (source.kind.as_db_str(), &source.root),
+            source_row_from_sql,
+        )?;
+        Ok(row)
     }
 
     pub fn begin_scan(&self, source: SourceDescriptor) -> Result<ScanId> {
@@ -558,6 +598,18 @@ impl Library {
             relinked: outcome.relinked,
             doubtful: outcome.doubtful,
         })
+    }
+
+    /// Every file of a source, by uri. Empty if there is no such source.
+    pub fn files(&self, source_id: &str) -> Result<Vec<FileRow>> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn
+            .prepare(&format!(
+                "{FILE_SELECT} WHERE l.source_id = ?1 ORDER BY l.uri"
+            ))?
+            .query_map([source_id], file_row_from_sql)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Files of a source whose [`FileDetails`] are still missing, at most
@@ -768,6 +820,46 @@ impl Library {
         Ok(rows)
     }
 
+    /// The tracks that have every word of `query`, whole or not, in the
+    /// title, artist, album or album artist, in any order and whatever the
+    /// case and accents. By artist, album and number; `offset` skips the
+    /// ones of the previous pages. Nothing is found by no words.
+    pub fn search(&self, query: &str, limit: u32, offset: u32) -> Result<SearchResult> {
+        let query = normalize::fold(query);
+        let words: Vec<&str> = query.split_whitespace().collect();
+        if words.is_empty() {
+            return Ok(SearchResult::default());
+        }
+        let conn = self.conn.lock().unwrap();
+        // SQLite can't fold accents, and an index of folded text would have
+        // to be kept up to date: reading every title is quick enough.
+        let mut statement = conn.prepare(
+            "SELECT id, title, artist, album, album_artist FROM recording
+             ORDER BY effective_artist_sort, album_sort, disc_no, track_no, title_sort, id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut text = String::new();
+            for column in 1..=4 {
+                // No word goes from one field to the next.
+                if let Some(field) = row.get::<_, Option<String>>(column)? {
+                    text.push_str(&normalize::fold(&field));
+                    text.push('\n');
+                }
+            }
+            if words.iter().all(|word| text.contains(word)) {
+                found.push(row.get::<_, String>(0)?);
+            }
+        }
+        let page = found.iter().skip(offset as usize).take(limit as usize);
+        let tracks = page.filter_map(|id| track_by_id(&conn, id).transpose());
+        Ok(SearchResult {
+            total: found.len() as u32,
+            tracks: tracks.collect::<rusqlite::Result<_>>()?,
+        })
+    }
+
     pub fn track(&self, id: &str) -> Result<Option<TrackRow>> {
         let conn = self.conn.lock().unwrap();
         Ok(track_by_id(&conn, id)?)
@@ -804,14 +896,7 @@ impl Library {
         let mut statement =
             conn.prepare("SELECT id, kind, root, added_at FROM source ORDER BY added_at")?;
         let rows = statement
-            .query_map([], |row| {
-                Ok(SourceRow {
-                    id: row.get(0)?,
-                    kind: SourceKind::from_db_str(&row.get::<_, String>(1)?),
-                    root: row.get(2)?,
-                    added_at: row.get(3)?,
-                })
-            })?
+            .query_map([], source_row_from_sql)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

@@ -819,3 +819,93 @@ fn genres_leave_with_their_recording() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+// --- sources, files and search ------------------------------------------------------
+
+#[test]
+fn a_source_can_be_added_without_a_scan() {
+    let lib = Library::open(":memory:").unwrap();
+    let added = lib.add_source(mediastore("a")).unwrap();
+    let again = lib.add_source(mediastore("a")).unwrap();
+    assert_eq!((&added.id, added.added_at), (&again.id, again.added_at));
+    assert_eq!(lib.sources().unwrap().len(), 1);
+    assert_eq!(added.kind, SourceKind::MediaStore);
+
+    // The first scan uses it, and adding it again doesn't disturb a scan.
+    let scan = lib.begin_scan(mediastore("a")).unwrap();
+    assert_eq!(scan.source_id, added.id);
+    lib.add_source(mediastore("a")).unwrap();
+    let farol = track("content://1", "Farol", "Lia Prado", "Mar Aberto", 1);
+    lib.upsert_batch(&scan, vec![farol]).unwrap();
+    assert_eq!(lib.finish_scan(scan).unwrap().added, 1);
+}
+
+#[test]
+fn files_are_listed_by_source() {
+    let lib = Library::open(":memory:").unwrap();
+    let mut farol = track("content://2", "Farol", "Lia Prado", "Mar Aberto", 1);
+    farol.path = Some("Music/farol.flac".to_string());
+    let cais = track("content://1", "Cais", "Lia Prado", "Mar Aberto", 2);
+    scan(&lib, "a", vec![farol.clone(), cais]);
+    scan(
+        &lib,
+        "b",
+        vec![track("content://3", "Neblina", "Lia Prado", "Serra", 1)],
+    );
+
+    let source = lib.sources().unwrap()[0].id.clone();
+    let files = lib.files(&source).unwrap();
+    let seen: Vec<_> = files
+        .iter()
+        .map(|f| (f.uri.as_str(), f.title.as_str()))
+        .collect();
+    assert_eq!(seen, [("content://1", "Cais"), ("content://2", "Farol")]);
+    let file = &files[1];
+    assert_eq!(file.path, farol.path);
+    assert_eq!((file.size, file.mtime), (farol.size, farol.mtime));
+    assert_eq!(
+        lib.track(&file.recording_id).unwrap().unwrap().title,
+        "Farol"
+    );
+    assert!(lib.files("none").unwrap().is_empty());
+}
+
+#[test]
+fn search_finds_every_word_anywhere() {
+    let lib = Library::open(":memory:").unwrap();
+    let mut guest = track("content://4", "Maré", "Zé da Serra", "Reunião", 1);
+    guest.album_artist = Some("Vários".to_string());
+    scan(
+        &lib,
+        "a",
+        vec![
+            track("content://1", "Farol", "O Cais", "Mar Aberto", 2),
+            track("content://2", "Âncora", "O Cais", "Mar Aberto", 1),
+            track("content://3", "Farol", "Lia Prado", "Serra", 1),
+            guest,
+        ],
+    );
+    let search = |query: &str| {
+        let result = lib.search(query, 10, 0).unwrap();
+        assert_eq!(result.total as usize, result.tracks.len());
+        let uris = result
+            .tracks
+            .into_iter()
+            .map(|t| t.uri.replace("content://", ""));
+        uris.collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(search("farol"), "1 3", "by artist: cais, lia prado");
+    assert_eq!(search("  ANCORA "), "2");
+    assert_eq!(search("aberto far"), "1", "any order, part of a word");
+    assert_eq!(search("o cais"), "2 1", "the article counts here");
+    assert_eq!(search("serra"), "3 4");
+    assert_eq!(search("varios mare"), "4");
+    assert_eq!(search("farolo"), "", "not across two fields");
+    assert_eq!(search("%"), "");
+    assert_eq!(search("   "), "");
+
+    let page = lib.search("a", 2, 1).unwrap();
+    assert_eq!((page.total, page.tracks.len()), (4, 2));
+    assert_eq!(page.tracks[0].uri, "content://1");
+    assert!(lib.search("a", 2, 9).unwrap().tracks.is_empty());
+}
