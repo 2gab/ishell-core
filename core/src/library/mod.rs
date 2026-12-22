@@ -33,7 +33,7 @@
 
 mod migrations;
 
-use crate::identity::{self, Change, Traits, clean_id};
+use crate::identity::{self, Change, Traits, agree, clean_id};
 use crate::normalize;
 use crate::ulid;
 
@@ -179,6 +179,45 @@ pub struct ScannedTrack {
     pub size: Option<i64>,
     pub mtime: Option<i64>,
     pub mbid: Option<String>,
+    /// Where the file is, for people and for telling files apart, when `uri`
+    /// doesn't say it (MediaStore).
+    pub path: Option<String>,
+    /// See [`FileDetails::audio_hash`]. If it isn't known during the scan, it
+    /// can come later.
+    pub audio_hash: Option<String>,
+}
+
+/// A file of a source, for [`Library::files_needing_details`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileRow {
+    pub recording_id: String,
+    /// Of the recording.
+    pub title: String,
+    pub uri: String,
+    pub path: Option<String>,
+    pub size: Option<i64>,
+    pub mtime: Option<i64>,
+    pub audio_hash: Option<String>,
+    /// Whether the app already told what [`FileDetails`] has, for the file
+    /// as it is now.
+    pub has_details: bool,
+}
+
+/// What can only be known by reading a whole file, which is too slow for a
+/// scan. See [`Library::add_file_details`].
+#[derive(Debug, Clone, Default)]
+pub struct FileDetails {
+    pub uri: String,
+    /// The file that was read: if it is not the one in the library any more,
+    /// the details are ignored.
+    pub size: Option<i64>,
+    pub mtime: Option<i64>,
+    /// Of the audio without the tags, as `docs/adr/0002-track-identity.md`
+    /// defines it. `None` if there is no way to calculate it: the app is not
+    /// asked again until the file changes.
+    pub audio_hash: Option<String>,
+    /// `None` leaves the one that is known.
+    pub mbid: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -261,6 +300,23 @@ fn track_row_from_sql(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
         added_at: row.get("added_at")?,
         updated_at: row.get("updated_at")?,
         uri: row.get("uri")?,
+    })
+}
+
+const FILE_SELECT: &str = "SELECT l.recording_id, r.title, l.uri, l.path, l.size, l.mtime, \
+     l.audio_hash, l.details_at IS NOT NULL AS has_details \
+     FROM location l JOIN recording r ON r.id = l.recording_id";
+
+fn file_row_from_sql(row: &Row<'_>) -> rusqlite::Result<FileRow> {
+    Ok(FileRow {
+        recording_id: row.get("recording_id")?,
+        title: row.get("title")?,
+        uri: row.get("uri")?,
+        path: row.get("path")?,
+        size: row.get("size")?,
+        mtime: row.get("mtime")?,
+        audio_hash: row.get("audio_hash")?,
+        has_details: row.get("has_details")?,
     })
 }
 
@@ -419,6 +475,59 @@ impl Library {
             relinked: outcome.relinked,
             doubtful: outcome.doubtful,
         })
+    }
+
+    /// Files of a source whose [`FileDetails`] are still missing, at most
+    /// `limit`: first those that playlists, the queue or the history need.
+    pub fn files_needing_details(&self, source_id: &str, limit: u32) -> Result<Vec<FileRow>> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn
+            .prepare(&format!(
+                "{FILE_SELECT} WHERE l.source_id = ?1 AND l.details_at IS NULL
+                 ORDER BY EXISTS (
+                     SELECT 1 FROM track_identity WHERE recording_id = l.recording_id
+                 ) DESC, l.uri LIMIT ?2"
+            ))?
+            .query_map((source_id, limit), file_row_from_sql)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Stores what the app found out by reading files, during a scan or not,
+    /// and looks for missing tracks with it. Returns how many playlist items
+    /// got their track back, counted as in [`ScanSummary::relinked`].
+    pub fn add_file_details(&self, source_id: &str, files: Vec<FileDetails>) -> Result<u32> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let now = now_unix_ms();
+        for file in files {
+            let recording_id: Option<String> = tx
+                .query_row(
+                    "UPDATE location SET audio_hash = ?1, details_at = ?2
+                     WHERE source_id = ?3 AND uri = ?4 AND size IS ?5 AND mtime IS ?6
+                     RETURNING recording_id",
+                    (
+                        clean_id(file.audio_hash.as_deref()),
+                        now,
+                        source_id,
+                        &file.uri,
+                        file.size,
+                        file.mtime,
+                    ),
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let mbid = clean_id(file.mbid.as_deref());
+            if let (Some(recording_id), Some(mbid)) = (recording_id, mbid) {
+                tx.execute(
+                    "UPDATE recording SET mbid = ?1 WHERE id = ?2",
+                    (mbid, recording_id),
+                )?;
+            }
+        }
+        let outcome = identity::relink_missing(&tx)?;
+        tx.commit()?;
+        Ok(outcome.relinked)
     }
 
     pub fn artists(&self) -> Result<Vec<ArtistRow>> {
@@ -638,6 +747,8 @@ fn upsert_one(
     let artist = effective_artist(&track.album_artist, &track.artist);
     let artist_key_sort = normalize::sort_key(&artist);
     let mbid = clean_id(track.mbid.as_deref());
+    let audio_hash = clean_id(track.audio_hash.as_deref());
+    let details_at = audio_hash.as_ref().map(|_| now);
 
     let existing_location = match existing_location {
         Some((recording_id, size, mtime)) if size != track.size || mtime != track.mtime => {
@@ -646,9 +757,15 @@ fn upsert_one(
                 [&recording_id],
                 Traits::from_row,
             )?;
+            let known_hash: Option<String> = tx.query_row(
+                "SELECT audio_hash FROM location WHERE source_id = ?1 AND uri = ?2",
+                (&scan.source_id, &track.uri),
+                |row| row.get(0),
+            )?;
             // Whatever comes next, this is the last that is known of it.
             identity::refresh(tx, "SELECT ?1", [&recording_id])?;
-            match known.change_to(&Traits::of_file(track)) {
+            let same_audio = agree(&known_hash, &audio_hash);
+            match known.change_to(&Traits::of_file(track), same_audio) {
                 Change::SameTrack => Some((recording_id, size, mtime)),
                 Change::Unreadable => {
                     // It stays as it was, size and date included, so that
@@ -678,10 +795,12 @@ fn upsert_one(
 
     match existing_location {
         Some((_, size, mtime)) if size == track.size && mtime == track.mtime => {
-            // Unchanged: just mark it as seen in this scan.
+            // Unchanged: just mark it as seen in this scan. The path is new to
+            // what was indexed before it was kept.
             tx.execute(
-                "UPDATE location SET last_seen_scan = ?1 WHERE source_id = ?2 AND uri = ?3",
-                (scan.scan_seq, &scan.source_id, &track.uri),
+                "UPDATE location SET last_seen_scan = ?1, path = COALESCE(?2, path)
+                 WHERE source_id = ?3 AND uri = ?4",
+                (scan.scan_seq, &track.path, &scan.source_id, &track.uri),
             )?;
         }
         Some((recording_id, _, _)) => {
@@ -698,7 +817,8 @@ fn upsert_one(
                 now,
             )?;
             tx.execute(
-                "UPDATE location SET size = ?1, mtime = ?2, last_seen_scan = ?3
+                "UPDATE location SET size = ?1, mtime = ?2, last_seen_scan = ?3,
+                    path = COALESCE(?6, path), audio_hash = ?7, details_at = ?8
                  WHERE source_id = ?4 AND uri = ?5",
                 (
                     track.size,
@@ -706,6 +826,9 @@ fn upsert_one(
                     scan.scan_seq,
                     &scan.source_id,
                     &track.uri,
+                    &track.path,
+                    &audio_hash,
+                    details_at,
                 ),
             )?;
             counters.updated += 1;
@@ -789,8 +912,9 @@ fn upsert_one(
             };
 
             tx.execute(
-                "INSERT INTO location (recording_id, source_id, uri, size, mtime, last_seen_scan)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO location (recording_id, source_id, uri, size, mtime, last_seen_scan,
+                    path, audio_hash, details_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 (
                     recording_id,
                     &scan.source_id,
@@ -798,6 +922,9 @@ fn upsert_one(
                     track.size,
                     track.mtime,
                     scan.scan_seq,
+                    &track.path,
+                    &audio_hash,
+                    details_at,
                 ),
             )?;
         }

@@ -184,6 +184,8 @@ impl From<ScannedTrack> for library::ScannedTrack {
             size: track.size,
             mtime: track.mtime,
             mbid: track.mbid,
+            path: None,
+            audio_hash: None,
         }
     }
 }

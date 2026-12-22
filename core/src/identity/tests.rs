@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::history::{EndReason, ListeningHistory, PlayRecord, TimeRange};
-use crate::library::{Library, ScanSummary, ScannedTrack, SourceDescriptor, SourceKind};
+use crate::library::{
+    FileDetails, Library, ScanSummary, ScannedTrack, SourceDescriptor, SourceKind,
+};
 use crate::playlist::{ItemRow, PlaylistSource, PlaylistStore, SqlitePlaylistStore};
 
 /// A library, with the queue and the history that refer to it.
@@ -644,4 +646,196 @@ fn from_a_1_0_database_the_missing_come_back() {
     for end in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{end}", path.display()));
     }
+}
+
+// --- by the audio ----------------------------------------------------------------
+
+fn hashed(track: ScannedTrack, hash: &str) -> ScannedTrack {
+    edited(track, |t| t.audio_hash = text(hash))
+}
+
+/// What the app says of a file it read in full.
+fn details(track: &ScannedTrack, hash: Option<&str>) -> FileDetails {
+    FileDetails {
+        uri: track.uri.clone(),
+        size: track.size,
+        mtime: track.mtime,
+        audio_hash: hash.map(str::to_string),
+        mbid: None,
+    }
+}
+
+impl Bench {
+    fn source(&self) -> String {
+        self.lib.sources().unwrap()[0].id.clone()
+    }
+
+    fn needing_details(&self) -> Vec<String> {
+        let files = self.lib.files_needing_details(&self.source(), 10).unwrap();
+        files.into_iter().map(|file| file.uri).collect()
+    }
+}
+
+#[test]
+fn the_same_audio_is_found_whatever_the_tags_and_the_place() {
+    let before = hashed(farol("/music/a.flac"), "a1:11");
+    let after = hashed(
+        edited(neblina("/music/x/b.flac"), |t| {
+            t.duration_ms = Some(200_000)
+        }),
+        "a1:11",
+    );
+    let (bench, _) = Bench::replaced(before, &[after]);
+    assert!(bench.follows("/music/x/b.flac"));
+}
+
+#[test]
+fn without_tags_the_audio_is_enough() {
+    let untagged = |uri: &str| {
+        let bare = |t: &mut ScannedTrack| {
+            (t.title, t.artist, t.album) = ("unknown title".into(), None, None);
+        };
+        hashed(edited(farol(uri), bare), "a1:11")
+    };
+    let other = hashed(untagged("/music/c.flac"), "a1:22");
+    let (bench, _) = Bench::replaced(
+        untagged("/music/a.flac"),
+        &[untagged("/music/b.flac"), other],
+    );
+    assert!(bench.follows("/music/b.flac"));
+}
+
+#[test]
+fn converted_the_audio_is_other_and_the_tags_decide() {
+    let before = hashed(farol("/music/a.flac"), "a1:11");
+    let (bench, _) = Bench::replaced(before, &[hashed(farol("/music/a.opus"), "a1:22")]);
+    assert!(bench.follows("/music/a.opus"));
+}
+
+#[test]
+fn the_same_audio_on_two_albums_goes_to_the_one_it_was_on() {
+    let on =
+        |uri: &str, album: &str| hashed(edited(farol(uri), |t| t.album = text(album)), "a1:11");
+    let (bench, _) = Bench::replaced(
+        on("/music/a.flac", "Mar Aberto"),
+        &[
+            on("/music/b.flac", "Coletânea"),
+            on("/music/c.flac", "Mar Aberto"),
+        ],
+    );
+    assert!(bench.follows("/music/c.flac"));
+}
+
+#[test]
+fn the_same_audio_with_a_length_far_from_it_is_in_doubt() {
+    let cut = edited(farol("/music/b.flac"), |t| t.duration_ms = Some(20_000));
+    let (bench, summary) = Bench::replaced(
+        hashed(farol("/music/a.flac"), "a1:11"),
+        &[hashed(cut, "a1:11")],
+    );
+    assert!(!bench.items()[0].available);
+    assert_eq!(summary.doubtful, 1);
+}
+
+#[test]
+fn at_the_same_uri_the_audio_tells_a_new_tag_from_other_music() {
+    let before = hashed(farol("/music/a.flac"), "a1:11");
+    let renamed = |t: &mut ScannedTrack| {
+        (t.title, t.artist, t.mtime) = ("Cais".into(), text("Outra"), Some(2));
+    };
+    let after = edited(before.clone(), renamed);
+    let (bench, _) = Bench::replaced(before, &[after]);
+    assert!(bench.follows("/music/a.flac"));
+}
+
+#[test]
+fn details_come_after_the_scan() {
+    let bench = Bench::new();
+    let (a, b) = (farol("/music/b.flac"), neblina("/music/a.flac"));
+    bench.scan(&[a.clone(), b.clone()]);
+    bench.queue(&["/music/b.flac"]);
+    assert_eq!(
+        bench.needing_details(),
+        ["/music/b.flac", "/music/a.flac"],
+        "what a playlist has comes first"
+    );
+    let mut with_mbid = details(&a, Some("a1:11"));
+    with_mbid.mbid = text("mb-1");
+    let source = bench.source();
+    // The second can't be calculated, and isn't asked for again.
+    let all = vec![with_mbid, details(&b, None)];
+    assert_eq!(bench.lib.add_file_details(&source, all).unwrap(), 0);
+    assert!(bench.needing_details().is_empty());
+    let id = bench.at("/music/b.flac");
+    let track = bench.lib.track(&id).unwrap().unwrap();
+    assert_eq!(track.mbid.as_deref(), Some("mb-1"));
+
+    // Unchanged files keep them; a changed one needs them again.
+    let changed = edited(b, |t| t.mtime = Some(99));
+    bench.scan(&[a, changed]);
+    assert_eq!(bench.needing_details(), ["/music/a.flac"]);
+}
+
+#[test]
+fn details_of_a_file_that_changed_meanwhile_are_ignored() {
+    let bench = Bench::new();
+    let old = farol("/music/a.flac");
+    bench.scan(&[edited(old.clone(), |t| t.mtime = Some(2))]);
+    let source = bench.source();
+    let late = vec![details(&old, Some("a1:11"))];
+    bench.lib.add_file_details(&source, late).unwrap();
+    assert_eq!(bench.needing_details(), ["/music/a.flac"]);
+}
+
+#[test]
+fn a_hash_that_comes_later_finds_what_the_scan_could_not() {
+    let before = farol("/music/a.flac");
+    let bench = Bench::new();
+    bench.scan(std::slice::from_ref(&before));
+    bench.queue(&["/music/a.flac"]);
+    bench.play("/music/a.flac");
+    let source = bench.source();
+    let known = vec![details(&before, Some("a1:11"))];
+    bench.lib.add_file_details(&source, known).unwrap();
+
+    let after = edited(neblina("/music/b.flac"), |t| t.duration_ms = Some(200_000));
+    assert_eq!(bench.scan(std::slice::from_ref(&after)).relinked, 0);
+    let read = vec![details(&after, Some("a1:11"))];
+    assert_eq!(bench.lib.add_file_details(&source, read).unwrap(), 3);
+    assert!(bench.follows("/music/b.flac"));
+}
+
+#[test]
+fn a_hash_survives_edits_that_come_before_the_next_one() {
+    let bench = Bench::new();
+    let a = hashed(farol("/music/a.flac"), "a1:11");
+    bench.scan(std::slice::from_ref(&a));
+    bench.queue(&["/music/a.flac"]);
+    bench.play("/music/a.flac");
+    // Edited, not yet read again, and gone.
+    bench.scan(&[edited(farol("/music/a.flac"), |t| t.mtime = Some(2))]);
+    bench.scan(&[]);
+    let back = edited(neblina("/music/b.flac"), |t| t.duration_ms = Some(200_000));
+    bench.scan(&[hashed(back, "a1:11")]);
+    assert!(bench.follows("/music/b.flac"));
+}
+
+#[test]
+fn a_media_store_path_is_a_place() {
+    let untagged = |uri: &str| {
+        edited(farol(uri), |t| {
+            (t.title, t.artist, t.album) = ("unknown title".into(), None, None);
+            t.path = text("Music/a.flac");
+        })
+    };
+    let bench = Bench::new();
+    let phone =
+        |files: &[ScannedTrack]| bench.scan_source(SourceKind::MediaStore, "external", files);
+    // Indexed before the path was kept: an unchanged file still gets it.
+    phone(&[edited(untagged("content://media/57"), |t| t.path = None)]);
+    phone(&[untagged("content://media/57")]);
+    bench.queue(&["content://media/57"]);
+    phone(&[]);
+    phone(&[untagged("content://media/90")]);
+    assert!(bench.items()[0].available);
 }

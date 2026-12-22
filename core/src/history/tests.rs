@@ -27,6 +27,7 @@ fn scanned(uri: &str, title: &str, artist: &str, album: &str, duration_ms: i64) 
         size: Some(1_000),
         mtime: Some(1_000),
         mbid: None,
+        ..ScannedTrack::default()
     }
 }
 

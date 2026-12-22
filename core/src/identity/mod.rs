@@ -26,7 +26,7 @@ use rusqlite::{Connection, OptionalExtension, Params};
 use crate::library::PREFERRED_LOCATION_ORDER_BY;
 use crate::ulid;
 pub(crate) use relink::relink_missing;
-pub(crate) use traits::{Change, Traits, clean_id};
+pub(crate) use traits::{Change, Traits, agree, clean_id};
 
 /// Everything an identity keeps, in the order of [`COLUMNS`], for the
 /// recordings `r` that a `WHERE` appended to it selects.

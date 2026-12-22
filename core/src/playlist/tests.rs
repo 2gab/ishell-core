@@ -37,6 +37,7 @@ fn seed_library(lib: &Library, songs: &[(&str, &str, &str, i64)]) -> Vec<String>
             size: Some(1_000),
             mtime: Some(1_000 + i as i64),
             mbid: None,
+            ..ScannedTrack::default()
         })
         .collect();
     lib.upsert_batch(&scan, tracks).unwrap();

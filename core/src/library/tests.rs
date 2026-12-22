@@ -20,6 +20,7 @@ fn track(uri: &str, title: &str, artist: &str, album: &str, track_no: i64) -> Sc
         size: Some(10_000_000),
         mtime: Some(1_000),
         mbid: None,
+        ..ScannedTrack::default()
     }
 }
 

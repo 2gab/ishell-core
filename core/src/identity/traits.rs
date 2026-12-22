@@ -44,7 +44,7 @@ pub(crate) struct Traits {
 }
 
 /// `None` when one of them is missing.
-pub(super) fn agree<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> Option<bool> {
+pub(crate) fn agree<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> Option<bool> {
     Some(a.as_ref()? == b.as_ref()?)
 }
 
@@ -137,8 +137,11 @@ impl Traits {
     /// of other music. If in doubt it is another track: an item that is
     /// unavailable can be put right, one that plays the wrong music may
     /// never be noticed.
-    pub fn change_to(&self, new: &Self) -> Change {
-        if agree(&self.mbid, &new.mbid) == Some(true) {
+    ///
+    /// `same_audio` is whether the hashes are the same, if both are known.
+    /// Different ones prove nothing: the file may have been converted.
+    pub fn change_to(&self, new: &Self, same_audio: Option<bool>) -> Change {
+        if same_audio == Some(true) || agree(&self.mbid, &new.mbid) == Some(true) {
             return Change::SameTrack;
         }
         let no_tags = |t: &Self| t.artist.is_none() && t.album_artist.is_none();
