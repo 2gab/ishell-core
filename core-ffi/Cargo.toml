@@ -12,6 +12,7 @@ name = "ishell_core_ffi"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
+ishell-audiohash = { path = "../audiohash" }
 ishell-core = { path = "../core" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 uniffi = "0.33"
