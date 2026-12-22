@@ -38,12 +38,13 @@ pub(crate) struct Traits {
     pub album: Option<String>,
     pub album_artist: Option<String>,
     pub track_no: Option<i64>,
+    pub disc_no: Option<i64>,
     pub duration_ms: Option<i64>,
     pub mbid: Option<String>,
 }
 
 /// `None` when one of them is missing.
-fn agree<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> Option<bool> {
+pub(super) fn agree<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> Option<bool> {
     Some(a.as_ref()? == b.as_ref()?)
 }
 
@@ -69,6 +70,7 @@ impl Traits {
             album: tag("album")?,
             album_artist: tag("album_artist")?,
             track_no: row.get("track_no")?,
+            disc_no: row.get("disc_no")?,
             duration_ms: row.get("duration_ms")?,
             mbid: clean_id(row.get::<_, Option<String>>("mbid")?.as_deref()),
         })
@@ -81,14 +83,35 @@ impl Traits {
             album: key(file.album.as_deref()),
             album_artist: key(file.album_artist.as_deref()),
             track_no: file.track_no,
+            disc_no: file.disc_no,
             duration_ms: file.duration_ms,
             mbid: clean_id(file.mbid.as_deref()),
         }
     }
 
     /// How far apart the durations are; `None` if one is not known.
-    fn duration_gap(&self, other: &Self) -> Option<u64> {
+    pub(super) fn duration_gap(&self, other: &Self) -> Option<u64> {
         Some(self.duration_ms?.abs_diff(other.duration_ms?))
+    }
+
+    /// Whether the durations are the same, give or take; `None` if one is
+    /// not known.
+    pub(super) fn close_to(&self, other: &Self) -> Option<bool> {
+        Some(self.duration_gap(other)? <= DURATION_TOLERANCE_MS)
+    }
+
+    /// Whether the tags alone are enough to say it is the same track. Being
+    /// on no album is the same as being on no album, but a title, an artist
+    /// and a duration are always needed. The number in the album only
+    /// counts if both have it: copies made before it was kept don't.
+    pub(super) fn same_tags(&self, other: &Self) -> bool {
+        agree(&self.title, &other.title) == Some(true)
+            && self.same_artist(other)
+            && self.album == other.album
+            && self.close_to(other) == Some(true)
+            && agree(&self.disc_no, &other.disc_no) != Some(false)
+            && agree(&self.track_no, &other.track_no) != Some(false)
+            && agree(&self.mbid, &other.mbid) != Some(false)
     }
 
     /// The artist of the track is compared with that of the track, and the
@@ -128,11 +151,11 @@ impl Traits {
         }
         let same_title = agree(&self.title, &new.title) == Some(true);
         let untagged = self.title.is_none() || no_tags(self);
-        let same = match self.duration_gap(new) {
-            Some(gap) if gap > DURATION_TOLERANCE_MS => false,
+        let same = match self.close_to(new) {
+            Some(false) => false,
             // Neighbours in an album have the same artist, and sometimes
             // the same length, but not the same number.
-            Some(_) => {
+            Some(true) => {
                 untagged
                     || same_title
                     || (self.same_artist(new)

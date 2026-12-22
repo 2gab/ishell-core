@@ -51,6 +51,7 @@ fn initial_scan_indexes_every_track() {
             updated: 0,
             removed: 0,
             relinked: 0,
+            doubtful: 0,
         }
     );
     let tracks = lib.tracks("Artist", Some("Album")).unwrap();
@@ -80,6 +81,7 @@ fn rescan_detects_new_changed_and_removed_files() {
             updated: 0,
             removed: 0,
             relinked: 0,
+            doubtful: 0,
         }
     );
 
@@ -103,6 +105,7 @@ fn rescan_detects_new_changed_and_removed_files() {
             updated: 1,
             removed: 1,
             relinked: 0,
+            doubtful: 0,
         }
     );
 
@@ -151,6 +154,7 @@ fn two_sources_same_track_is_one_recording_two_locations() {
             updated: 0,
             removed: 0,
             relinked: 0,
+            doubtful: 0,
         }
     );
 
@@ -311,6 +315,7 @@ fn untagged_tracks_with_same_title_never_dedup() {
             updated: 0,
             removed: 0,
             relinked: 0,
+            doubtful: 0,
         }
     );
     assert_eq!(lib.tracks("unknown artist", None).unwrap().len(), 2);
@@ -337,6 +342,7 @@ fn same_source_never_dedups_even_with_identical_tags() {
             updated: 0,
             removed: 0,
             relinked: 0,
+            doubtful: 0,
         }
     );
     assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);
@@ -372,6 +378,7 @@ fn cross_source_dedup_tolerates_small_duration_difference() {
             updated: 0,
             removed: 0,
             relinked: 0,
+            doubtful: 0,
         }
     );
     let tracks = lib.tracks("Artist", Some("Album")).unwrap();
@@ -409,6 +416,7 @@ fn cross_source_dedup_rejects_large_duration_difference() {
             updated: 0,
             removed: 0,
             relinked: 0,
+            doubtful: 0,
         }
     );
     assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);
@@ -444,6 +452,7 @@ fn cross_source_dedup_rejects_mismatched_mbid() {
             updated: 0,
             removed: 0,
             relinked: 0,
+            doubtful: 0,
         }
     );
     assert_eq!(lib.tracks("Artist", Some("Album")).unwrap().len(), 2);

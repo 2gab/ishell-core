@@ -93,7 +93,7 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    fn as_db_str(self) -> &'static str {
+    pub(crate) fn as_db_str(self) -> &'static str {
         match self {
             SourceKind::MediaStore => "mediastore",
             SourceKind::SafTree => "saf_tree",
@@ -150,12 +150,13 @@ pub struct ScanSummary {
     pub added: u32,
     pub updated: u32,
     pub removed: u32,
-    /// How many playlist items (across the worktree and every commit's
-    /// cache/operations -- see [`crate::playlist::relink_orphaned_items`])
-    /// got their `recording_id` filled back in because this scan brought
-    /// back a matching recording. 0 whenever no playlist tables reference
-    /// an orphaned item that matches, which is the common case.
+    /// How many playlist items got their track back because this scan found
+    /// it: every item of the queue and of every commit that has it counts,
+    /// so one track may count many times.
     pub relinked: u32,
+    /// How many tracks missing from the queue or from a playlist have
+    /// candidates, but none certain enough to be chosen without the user.
+    pub doubtful: u32,
 }
 
 /// One file as reported by the Android-side scanner for a given source. Not
@@ -265,7 +266,7 @@ fn track_row_from_sql(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
 
 /// "Unknown artist", the fallback used when a recording has neither
 /// `album_artist` nor `artist` tagged.
-pub(crate) const UNKNOWN_ARTIST: &str = "unknown artist";
+const UNKNOWN_ARTIST: &str = "unknown artist";
 
 fn effective_artist(album_artist: &Option<String>, artist: &Option<String>) -> String {
     album_artist
@@ -405,15 +406,9 @@ impl Library {
             [],
         )? as u32;
 
-        // Now that this scan has settled which recordings exist, see if
-        // any playlist item orphaned by an earlier scan (its recording
-        // gone, see docs/adr/0002-track-identity.md) matches one that
-        // just (re)appeared -- see crate::playlist::relink_orphaned_items.
-        let relinked = crate::playlist::relink_orphaned_items(&tx)?;
-        // Same for listening history: plays orphaned by an earlier scan
-        // point back at the recording that just reappeared. Not counted in
-        // `relinked` (that field is documented as playlist items only).
-        crate::history::relink_orphaned_plays(&tx)?;
+        // Now that this scan has settled which recordings exist, some of the
+        // tracks that had gone may be back.
+        let outcome = identity::relink_missing(&tx)?;
 
         tx.commit()?;
 
@@ -421,7 +416,8 @@ impl Library {
             added: counters.added,
             updated: counters.updated,
             removed: counters.removed + removed,
-            relinked,
+            relinked: outcome.relinked,
+            doubtful: outcome.doubtful,
         })
     }
 
@@ -564,6 +560,8 @@ impl Library {
             "DELETE FROM recording WHERE id NOT IN (SELECT DISTINCT recording_id FROM location)",
             [],
         )?;
+        // Another source may have the same music.
+        identity::relink_missing(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -853,6 +851,12 @@ fn update_recording_metadata(
         ],
     )?;
     Ok(())
+}
+
+/// An older schema, for tests of what happens to its data.
+#[cfg(test)]
+pub(crate) fn migrate_up_to(conn: &Connection, version: usize) {
+    migrations::apply_up_to(conn, version).unwrap();
 }
 
 #[cfg(test)]

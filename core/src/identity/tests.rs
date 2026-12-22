@@ -345,3 +345,303 @@ fn an_mbid_from_a_second_source_is_stored() {
         Some("mb-1")
     );
 }
+
+// --- coming back --------------------------------------------------------------------
+
+impl Bench {
+    /// A queue, a playlist and a play of `before`, and then only `after` in
+    /// the folder.
+    fn replaced(before: ScannedTrack, after: &[ScannedTrack]) -> (Self, ScanSummary) {
+        let bench = Self::new();
+        let uri = before.uri.clone();
+        bench.scan(&[before]);
+        bench.queue(&[&uri]);
+        bench.play(&uri);
+        let summary = bench.scan(after);
+        (bench, summary)
+    }
+
+    /// Whether the queue, the playlist and the play have the track at `uri`.
+    fn follows(&self, uri: &str) -> bool {
+        let id = self.at(uri);
+        let everywhere = [
+            "worktree_item",
+            "playlist_commit_item",
+            "playlist_operation",
+            "play",
+        ]
+        .map(|table| {
+            self.count(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE recording_id = '{id}'"
+            ))
+        });
+        assert!(
+            everywhere == [1; 4] || everywhere == [0; 4],
+            "{everywhere:?}"
+        );
+        everywhere == [1; 4]
+    }
+}
+
+fn edited(mut track: ScannedTrack, change: impl Fn(&mut ScannedTrack)) -> ScannedTrack {
+    change(&mut track);
+    track
+}
+
+fn text(text: &str) -> Option<String> {
+    Some(text.to_string())
+}
+
+#[test]
+fn renamed_moved_or_converted_is_found_by_its_tags() {
+    let (bench, summary) = Bench::replaced(farol("/music/a.flac"), &[farol("/music/b/c.flac")]);
+    assert!(bench.follows("/music/b/c.flac"));
+    assert_eq!((summary.relinked, summary.doubtful), (3, 0));
+
+    let converted = edited(farol("/music/a.opus"), |t| {
+        (t.size, t.duration_ms) = (Some(3_000), Some(200_007));
+    });
+    let (bench, _) = Bench::replaced(farol("/music/a.flac"), &[converted]);
+    assert!(bench.follows("/music/a.opus"));
+}
+
+#[test]
+fn deleted_and_restored_keeps_its_place_in_every_commit() {
+    let bench = Bench::new();
+    bench.scan(&[farol("/music/a.flac"), neblina("/music/b.flac")]);
+    bench.queue(&["/music/a.flac", "/music/b.flac"]);
+    let before = bench.items();
+    bench.store.worktree_remove(&before[1].item_id).unwrap();
+    bench.store.commit("sem neblina").unwrap();
+
+    bench.scan(&[]);
+    let gone = bench.items();
+    assert_eq!(gone.len(), 1);
+    assert!(!gone[0].available);
+    bench.scan(&[farol("/music/a.flac"), neblina("/music/b.flac")]);
+
+    let items = bench.items();
+    assert_eq!(items[0].item_id, before[0].item_id);
+    assert!(items[0].available);
+    let missing = "SELECT COUNT(*) FROM playlist_commit_item WHERE recording_id IS NULL";
+    assert_eq!(bench.count(missing), 0, "also in the older commit");
+    let id = bench.store.playlists().unwrap()[0].id.clone();
+    assert_eq!(bench.store.log(&id).unwrap().len(), 2, "no commit was made");
+}
+
+#[test]
+fn a_compilation_is_found_again() {
+    let track = |uri: &str| edited(farol(uri), |t| t.album_artist = text("Vários"));
+    let (bench, _) = Bench::replaced(track("/music/a.flac"), &[track("/music/b.flac")]);
+    assert!(bench.follows("/music/b.flac"));
+
+    // Other artist, same title and length, in the same compilation.
+    let other = edited(track("/music/b.flac"), |t| t.artist = text("Banda Norte"));
+    let (bench, summary) = Bench::replaced(track("/music/a.flac"), &[other]);
+    assert!(!bench.follows("/music/b.flac"));
+    assert_eq!(summary.doubtful, 1);
+}
+
+#[test]
+fn a_loose_track_without_album_is_found_again() {
+    let track = |uri: &str| edited(farol(uri), |t| t.album = None);
+    let (bench, _) = Bench::replaced(track("/music/a.flac"), &[track("/music/b.flac")]);
+    assert!(bench.follows("/music/b.flac"));
+}
+
+#[test]
+fn other_versions_are_never_taken_for_the_track() {
+    let b = || farol("/music/b.flac");
+    for (what, other) in [
+        (
+            "other album",
+            edited(b(), |t| t.album = text("Ao Vivo no Cais")),
+        ),
+        ("no album", edited(b(), |t| t.album = None)),
+        (
+            "live, by the title",
+            edited(b(), |t| t.title = "Farol (Ao Vivo)".into()),
+        ),
+        (
+            "live, by the length",
+            edited(b(), |t| t.duration_ms = Some(260_000)),
+        ),
+        ("no length", edited(b(), |t| t.duration_ms = None)),
+        ("other number", edited(b(), |t| t.track_no = Some(8))),
+        ("other disc", edited(b(), |t| t.disc_no = Some(2))),
+        (
+            "other artist",
+            edited(b(), |t| t.artist = text("Banda Norte")),
+        ),
+    ] {
+        let (bench, summary) = Bench::replaced(farol("/music/a.flac"), &[other]);
+        assert!(!bench.follows("/music/b.flac"), "{what}");
+        assert_eq!(summary.relinked, 0, "{what}");
+        assert_eq!(bench.items().len(), 1, "{what}");
+    }
+
+    let mbid = |uri: &str, mbid: &str| edited(farol(uri), |t| t.mbid = text(mbid));
+    let (bench, summary) = Bench::replaced(
+        mbid("/music/a.flac", "mb-1"),
+        &[mbid("/music/b.flac", "mb-2")],
+    );
+    assert!(!bench.follows("/music/b.flac"));
+    assert_eq!(summary.doubtful, 1);
+}
+
+#[test]
+fn between_two_that_fit_the_user_decides() {
+    let (bench, summary) = Bench::replaced(
+        farol("/music/a.flac"),
+        &[farol("/music/b.flac"), farol("/music/c.flac")],
+    );
+    assert!(!bench.items()[0].available);
+    assert_eq!((summary.relinked, summary.doubtful), (0, 1));
+
+    // One of them goes: there is no doubt any more.
+    let summary = bench.scan(&[farol("/music/c.flac")]);
+    assert!(bench.follows("/music/c.flac"));
+    assert_eq!(summary.doubtful, 0);
+}
+
+#[test]
+fn the_same_mbid_is_enough() {
+    let before = edited(farol("/music/a.flac"), |t| t.mbid = text("mb-1"));
+    let after = edited(neblina("/music/b.flac"), |t| {
+        (t.mbid, t.duration_ms) = (text("MB-1"), Some(207_000));
+    });
+    let (bench, _) = Bench::replaced(before.clone(), std::slice::from_ref(&after));
+    assert!(bench.follows("/music/b.flac"));
+
+    // On two albums, the one it was on.
+    let same_album = edited(after.clone(), |t| {
+        (t.uri, t.album) = ("/music/c.flac".into(), text("Mar Aberto"));
+    });
+    let (bench, _) = Bench::replaced(before.clone(), &[after.clone(), same_album]);
+    assert!(bench.follows("/music/c.flac"));
+
+    // A minute shorter: the tag may be wrong. Not even the tags decide then.
+    let short = edited(after, |t| t.duration_ms = Some(140_000));
+    let (bench, summary) = Bench::replaced(before, &[short, farol("/music/c.flac")]);
+    assert!(!bench.items()[0].available);
+    assert_eq!(summary.doubtful, 1);
+}
+
+#[test]
+fn without_tags_the_same_place_and_size_are_enough() {
+    let untagged = |uri: &str| {
+        edited(farol(uri), |t| {
+            (t.title, t.artist, t.album) = ("unknown title".into(), text("<unknown>"), None);
+        })
+    };
+    let bench = Bench::new();
+    bench.scan(&[untagged("/music/a.flac")]);
+    bench.queue(&["/music/a.flac"]);
+    bench.scan(&[]);
+    // Neither a file with other length there, nor the same one elsewhere.
+    let other = edited(untagged("/music/a.flac"), |t| t.duration_ms = Some(90_000));
+    assert_eq!(bench.scan(&[other]).relinked, 0);
+    bench.scan(&[]);
+    let summary = bench.scan(&[untagged("/music/b/a.flac")]);
+    assert_eq!((summary.relinked, summary.doubtful), (0, 1));
+    bench.scan(&[]);
+    bench.scan(&[untagged("/music/a.flac")]);
+    assert!(bench.items()[0].available);
+}
+
+#[test]
+fn a_media_store_uri_proves_nothing() {
+    let untagged = edited(farol("content://media/57"), |t| {
+        (t.title, t.artist, t.album) = ("unknown title".into(), None, None);
+    });
+    let bench = Bench::new();
+    let phone =
+        |files: &[ScannedTrack]| bench.scan_source(SourceKind::MediaStore, "external", files);
+    phone(std::slice::from_ref(&untagged));
+    bench.queue(&["content://media/57"]);
+    phone(&[]);
+    let summary = phone(&[untagged]);
+    assert_eq!((summary.relinked, summary.doubtful), (0, 0));
+}
+
+#[test]
+fn removing_the_phone_leaves_the_files_of_the_computer() {
+    // What importing a backup does: the uris of the phone are of no use, and
+    // here the tags of a track are not quite the same.
+    let bench = Bench::new();
+    let phone = edited(farol("content://media/57"), |t| t.disc_no = None);
+    bench.scan_source(SourceKind::MediaStore, "external", &[phone]);
+    bench.queue(&["content://media/57"]);
+    bench.play("content://media/57");
+    bench.scan(&[farol("/music/a.flac")]);
+    assert!(!bench.follows("/music/a.flac"));
+    let source = bench.lib.sources().unwrap()[0].id.clone();
+    bench.lib.remove_source(&source).unwrap();
+    assert!(bench.follows("/music/a.flac"), "without another scan");
+}
+
+#[test]
+fn a_reused_uri_and_the_track_under_a_new_one() {
+    let bench = Bench::new();
+    let phone =
+        |files: &[ScannedTrack]| bench.scan_source(SourceKind::MediaStore, "external", files);
+    phone(&[farol("content://media/57")]);
+    bench.queue(&["content://media/57"]);
+    bench.play("content://media/57");
+    phone(&[neblina("content://media/57"), farol("content://media/58")]);
+    assert!(bench.follows("content://media/58"));
+}
+
+#[test]
+fn new_items_do_not_share_an_identity_that_was_relinked() {
+    let (bench, _) = Bench::replaced(farol("/music/a.flac"), &[farol("/music/b.flac")]);
+    bench
+        .store
+        .worktree_insert(None, vec![bench.at("/music/b.flac")])
+        .unwrap();
+    let items = bench.items();
+    assert_eq!(items[0].recording_id, items[1].recording_id);
+    assert_ne!(items[0].identity_id, items[1].identity_id);
+}
+
+#[test]
+fn from_a_1_0_database_the_missing_come_back() {
+    let path = std::env::temp_dir().join(format!("ishell-v4-{}.sqlite3", crate::ulid::new_ulid()));
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    crate::library::migrate_up_to(&conn, 4);
+    conn.execute_batch(
+        "INSERT INTO worktree_item VALUES
+            (0, 'i1', NULL, 'Farol', 'Lia Prado', 'Mar Aberto', 200000),
+            (1, 'i2', NULL, 'unknown title', NULL, NULL, 200000);
+         INSERT INTO play VALUES ('y1', NULL, 0, 200000, 200000, 200000, 'completed', NULL, 'Farol', 'farol',
+            'Lia Prado', 'lia prado', 'Mar Aberto', 'mar aberto', 200000),
+            ('y2', NULL, 0, 200000, 200000, 200000, 'completed', NULL, 'Farol', 'farol',
+            'Vários', 'varios', 'Mar Aberto', 'mar aberto', 200000);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let lib = Library::open(path.to_str().unwrap()).unwrap();
+    let store = SqlitePlaylistStore::new(lib.shared_connection());
+    let history = ListeningHistory::new(lib.shared_connection());
+    let bench = Bench {
+        lib,
+        store,
+        history,
+    };
+    bench.scan(&[edited(farol("/music/a.flac"), |t| {
+        t.album_artist = text("Vários")
+    })]);
+    let available: Vec<bool> = bench.items().iter().map(|item| item.available).collect();
+    assert_eq!(available, [true, false]);
+    let id = bench.at("/music/a.flac");
+    let plays = bench.history.recording_stats(&id).unwrap().play_count;
+    assert_eq!(
+        plays, 1,
+        "only what named the artist of the album, as before"
+    );
+    drop(bench);
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+    }
+}

@@ -9,9 +9,13 @@
 //! it was first used, and again right before its recording leaves the library
 //! ([`refresh`]), so it includes whatever was learned in between.
 //!
+//! When the library changes, [`relink_missing`] looks for the tracks that are
+//! gone; what it goes by is in the `relink` module.
+//!
 //! The rows that point to an identity always have the same `recording_id` as
 //! the identity itself, or none, like it.
 
+mod relink;
 mod traits;
 
 #[cfg(test)]
@@ -21,6 +25,7 @@ use rusqlite::{Connection, OptionalExtension, Params};
 
 use crate::library::PREFERRED_LOCATION_ORDER_BY;
 use crate::ulid;
+pub(crate) use relink::relink_missing;
 pub(crate) use traits::{Change, Traits, clean_id};
 
 /// Everything an identity keeps, in the order of [`COLUMNS`], for the
