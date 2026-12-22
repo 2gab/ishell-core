@@ -3,61 +3,68 @@
 //! MP3 and AAC (ADTS), which have no signature of their own.
 
 use std::io::{Read, Seek};
-use std::ops::Range;
 
 use crate::input::Input;
 use crate::{HashError, Result};
 
-/// How far into the file the first MP3 frame may be. Padding after the tag,
-/// or a stream cut mid-frame, puts bytes before it; they count as audio.
-const SEARCH: u64 = 64 * 1024;
-const MAX_FRAME: u64 = 1441;
-const FRAMES_IN_A_ROW: usize = 3;
+/// How far into the file the first MP3 frame may be, as in ffmpeg.
+const SEARCH: usize = 64 * 1024;
+const MAX_FRAME: usize = 1441;
+/// How many frames, each ending where the next begins, prove that the first
+/// is real. ffmpeg settles for two and puts an index before them, so three
+/// may still be stray bytes that it copied. See ADR 0004.
+const FRAMES_IN_A_ROW: usize = 4;
 
-/// The frame that is not audio: the Xing/Info one, which describes the file
-/// and which ffmpeg writes anew whenever it copies the stream. The range is
-/// empty if there is none, and `None` means that this is neither format.
-pub fn index_frame<R: Read + Seek>(
+/// Where the audio starts: after any stray bytes and index frames, if it is
+/// MP3. `None` means that this is neither format.
+pub fn first_frame<R: Read + Seek>(
     input: &mut Input<R>,
     start: u64,
     end: u64,
-) -> Result<Option<Range<u64>>> {
-    let window = (end - start).min(SEARCH + MAX_FRAME * FRAMES_IN_A_ROW as u64);
+) -> Result<Option<u64>> {
+    let window = (end - start).min((SEARCH + MAX_FRAME * FRAMES_IN_A_ROW) as u64);
     let mut bytes = vec![0; window as usize];
     input.read(start, &mut bytes)?;
-    if is_adts(&bytes) {
-        return Ok(Some(start..start));
-    }
-    // One header is enough at the very start. Further in, chance matches are
-    // common, so it takes several frames, each ending where the next begins.
-    let first = if is_mp3(&bytes) {
-        Some(0)
-    } else {
-        (1..bytes.len().min(SEARCH as usize)).find(|at| is_run(&bytes[*at..]))
+
+    let search = 0..bytes.len().min(SEARCH);
+    let first = match search
+        .into_iter()
+        .find(|at| run(&bytes[*at..]) == Run::Proven)
+    {
+        Some(first) => first,
+        None if is_adts(&bytes) => return Ok(Some(start)),
+        // Too short to prove, but with nothing in it that says otherwise.
+        None if run(&bytes) == Run::CutShort => 0,
+        None => return Ok(None),
     };
-    let Some(first) = first else {
-        return Ok(None);
-    };
-    let frame = &bytes[first..];
-    let at = start + first as u64;
-    // Fraunhofer's index, always at the same place. The definition does not
-    // say what to do with it.
-    if frame.get(36..40) == Some(b"VBRI") {
-        return Err(HashError::Unsupported);
+
+    // There may be several: ffmpeg does not notice one that comes after stray
+    // bytes, and writes its own before it.
+    let mut at = start + first as u64;
+    while let Some(size) = index_frame(input, at, end)? {
+        at += size;
+        if at > end {
+            return Err(HashError::Truncated);
+        }
     }
-    if !has_xing(frame) {
-        return Ok(Some(at..at));
-    }
-    let size = frame_size(frame).ok_or(HashError::Corrupt("Xing frame without a size"))?;
-    let frame_end = at + size as u64;
-    if frame_end > end {
-        return Err(HashError::Truncated);
-    }
-    Ok(Some(at..frame_end))
+    Ok(Some(at))
 }
 
-/// Whether an MP3 frame has the Xing/Info mark, right after its side info.
-fn has_xing(frame: &[u8]) -> bool {
+/// The size of the frame at `at`, if it describes the file instead of having
+/// audio.
+fn index_frame<R: Read + Seek>(input: &mut Input<R>, at: u64, end: u64) -> Result<Option<u64>> {
+    let mut frame = [0; 42];
+    let available = (end - at).min(frame.len() as u64) as usize;
+    input.read(at, &mut frame[..available])?;
+    if !is_mp3(&frame) || !has_index(&frame) {
+        return Ok(None);
+    }
+    Ok(frame_size(&frame).map(|size| size as u64))
+}
+
+/// Whether an MP3 frame has the mark of an index: Xing/Info, right after the
+/// side info, or Fraunhofer's VBRI, always at the same place.
+fn has_index(frame: &[u8; 42]) -> bool {
     let is_v1 = frame[1] & 0x08 != 0;
     let is_mono = frame[3] >> 6 == 3;
     let at = match (is_v1, is_mono) {
@@ -65,10 +72,10 @@ fn has_xing(frame: &[u8]) -> bool {
         (true, true) | (false, false) => 21,
         (false, true) => 13,
     };
-    let mark = |at| matches!(frame.get(at..at + 4), Some(b"Xing" | b"Info"));
+    let is_xing = |at| matches!(&frame[at..at + 4], b"Xing" | b"Info");
     // Encoders disagree on whether a CRC moves it by two bytes.
     let has_crc = frame[1] & 1 == 0;
-    mark(at) || has_crc && mark(at + 2)
+    is_xing(at) || has_crc && is_xing(at + 2) || &frame[36..40] == b"VBRI"
 }
 
 fn is_adts(bytes: &[u8]) -> bool {
@@ -80,22 +87,33 @@ fn is_mp3(bytes: &[u8]) -> bool {
         if b1 & 0xe6 == 0xe2 && b1 & 0x18 != 0x08 && b2 >> 4 != 15 && b2 & 0x0c != 0x0c)
 }
 
-fn is_run(bytes: &[u8]) -> bool {
+#[derive(PartialEq)]
+enum Run {
+    Proven,
+    /// Only valid frames, but the file ends before there are enough.
+    CutShort,
+    Broken,
+}
+
+fn run(bytes: &[u8]) -> Run {
     let mut at = 0;
-    for _ in 0..FRAMES_IN_A_ROW {
-        let Some(frame) = bytes.get(at..).filter(|frame| is_mp3(frame)) else {
-            return false;
-        };
-        // Same version and sample rate throughout.
-        if frame[1] & 0xfe != bytes[1] & 0xfe || frame[2] & 0x0c != bytes[2] & 0x0c {
-            return false;
+    for frames in 0..FRAMES_IN_A_ROW {
+        let rest = bytes.get(at..).unwrap_or_default();
+        if frames > 0 && rest.len() < 4 {
+            return Run::CutShort;
         }
-        let Some(size) = frame_size(frame) else {
-            return false;
+        // Same version and sample rate throughout.
+        let is_like_first =
+            is_mp3(rest) && rest[1] & 0xfe == bytes[1] & 0xfe && rest[2] & 0x0c == bytes[2] & 0x0c;
+        if !is_like_first {
+            return Run::Broken;
+        }
+        let Some(size) = frame_size(rest) else {
+            return Run::Broken;
         };
         at += size;
     }
-    true
+    Run::Proven
 }
 
 /// `None` for the free format, whose frames do not declare a size.

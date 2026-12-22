@@ -64,7 +64,9 @@ impl Seek for Virtual {
 #[test]
 fn a_big_file_takes_little_memory() {
     const LEN: u64 = 64 << 20;
-    let mp3 = b"\xff\xfb\x90\x00".to_vec();
+    let mut frame = b"\xff\xfb\x90\x00".to_vec();
+    frame.resize(417, 0);
+    let mp3 = frame.repeat(4);
     let mut wav = b"RIFF....WAVEdata....".to_vec();
     wav[4..8].copy_from_slice(&(LEN as u32 - 8).to_le_bytes());
     wav[16..20].copy_from_slice(&(LEN as u32 - 20).to_le_bytes());

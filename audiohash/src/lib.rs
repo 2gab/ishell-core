@@ -3,8 +3,8 @@
 //! The `a1` audio hash: SHA-256 of a file's audio bytes, without its tags.
 //!
 //! The definition is `docs/adr/0002-track-identity.md`, as changed by
-//! `docs/adr/0003-audio-hash-clarifications.md`. Only the structure of the
-//! file is read; nothing is decoded. When the definition does not settle
+//! 0003 and 0004 for MP3. Only the structure of the file is read; nothing is
+//! decoded. When the definition does not settle
 //! a case, the answer is an error and never a guessed value: a missing hash
 //! can be filled in later, a wrong one is stored for good.
 
@@ -107,13 +107,12 @@ pub fn audio_hash<R: Read + Seek>(reader: R) -> Result<AudioHash> {
         if start == end {
             return Err(HashError::NoAudio);
         }
-        let skipped = if head.starts_with(b"fLaC") {
-            start..flac::first_frame(&mut input, start, end)?
+        let audio = if head.starts_with(b"fLaC") {
+            flac::first_frame(&mut input, start, end)?
         } else {
-            mpeg::index_frame(&mut input, start, end)?.ok_or(HashError::Unsupported)?
+            mpeg::first_frame(&mut input, start, end)?.ok_or(HashError::Unsupported)?
         };
-        sink.copy(&mut input, start, skipped.start)?;
-        sink.copy(&mut input, skipped.end, end)?;
+        sink.copy(&mut input, audio, end)?;
     }
     sink.finish()
 }

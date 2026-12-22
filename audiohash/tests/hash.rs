@@ -6,6 +6,7 @@ use ishell_audiohash::{HashError, audio_hash};
 
 const ADR_0002: &str = include_str!("../../docs/adr/0002-audio-hash-vectors.txt");
 const ADR_0003: &str = include_str!("../../docs/adr/0003-audio-hash-vectors.txt");
+const ADR_0004: &str = include_str!("../../docs/adr/0004-audio-hash-vectors.txt");
 
 struct Vector {
     name: &'static str,
@@ -14,9 +15,9 @@ struct Vector {
 }
 
 fn vectors() -> Vec<Vector> {
-    let lines = ADR_0002
-        .lines()
-        .chain(ADR_0003.lines())
+    let lines = [ADR_0002, ADR_0003, ADR_0004]
+        .into_iter()
+        .flat_map(str::lines)
         .filter(|line| !line.starts_with('#'));
     lines
         .map(|line| {
@@ -77,8 +78,17 @@ fn ape(version: u32) -> Vec<u8> {
     tag
 }
 
+/// MPEG-1, 128 kbit/s, 44.1 kHz, stereo: 417 bytes a frame.
+const HEADER: [u8; 4] = [0xff, 0xfb, 0x90, 0x00];
+
 fn mp3(audio: &[u8]) -> Vec<u8> {
-    [&[0xff, 0xfb, 0x90, 0x00], audio].concat()
+    frames(HEADER, 417, audio)
+}
+
+/// Frames of `size` bytes with `audio` in them. The last may be cut short.
+fn frames(header: [u8; 4], size: usize, audio: &[u8]) -> Vec<u8> {
+    let frames = audio.chunks(size - 4);
+    frames.flat_map(|part| [&header, part].concat()).collect()
 }
 
 fn flac(blocks: &[(u8, &[u8])], audio: &[u8]) -> Vec<u8> {
@@ -152,7 +162,7 @@ fn opus(serial: u32, comment: &[u8], audio: &[u8], per_page: usize) -> Vec<u8> {
 #[test]
 fn every_vector_of_the_adrs() {
     let vectors = vectors();
-    assert_eq!(vectors.len(), 21 + 6);
+    assert_eq!(vectors.len(), 21 + 6 + 13);
     for vector in vectors {
         match (hash(&vector.file), vector.hash) {
             (Ok(actual), Some(expected)) => assert_eq!(actual, expected, "{}", vector.name),
@@ -297,15 +307,20 @@ fn what_the_adr_does_not_cover_is_refused() {
 
 #[test]
 fn an_ffmpeg_copy_with_new_tags_keeps_the_hash() {
-    for name in ["mp3-lame", "mp3-mpeg2-vbr"] {
+    let mut copies = 0;
+    for after in vectors() {
+        let Some(name) = after.name.strip_suffix("-after-ffmpeg-copy") else {
+            continue;
+        };
         let before = vector(name);
-        let after = vector(&format!("{name}-after-ffmpeg-copy"));
-        assert!(!before.starts_with(b"ID3") && after.starts_with(b"ID3"));
+        assert!(!before.starts_with(b"ID3") && after.file.starts_with(b"ID3"));
         // ffmpeg signs the Info frame that it writes.
         let signed = |file: &[u8]| file.windows(4).any(|bytes| bytes == b"Lavf");
-        assert!(!signed(&before) && signed(&after), "{name}");
-        assert_eq!(hash(&before).unwrap(), hash(&after).unwrap(), "{name}");
+        assert!(!signed(&before) && signed(&after.file), "{name}");
+        assert_eq!(hash(&before).unwrap(), hash(&after.file).unwrap(), "{name}");
+        copies += 1;
     }
+    assert_eq!(copies, 8);
 }
 
 /// A frame of `size` bytes with `mark` at `at`.
@@ -317,11 +332,9 @@ fn marked(header: [u8; 4], size: usize, mark: &[u8; 4], at: usize) -> Vec<u8> {
 }
 
 #[test]
-fn the_xing_frame_is_not_audio() {
-    let audio = mp3(&audio());
-    let expected = hash(&audio).unwrap();
+fn index_frames_are_not_audio() {
     for (header, size, at) in [
-        ([0xff, 0xfb, 0x90, 0x00], 417, 36), // MPEG-1, stereo
+        (HEADER, 417, 36),                   // MPEG-1, stereo
         ([0xff, 0xfb, 0x92, 0xc0], 418, 21), // MPEG-1, mono, padded
         ([0xff, 0xfa, 0x90, 0x00], 417, 36), // with a CRC
         ([0xff, 0xfa, 0x90, 0x00], 417, 38), // with a CRC, counted
@@ -329,42 +342,58 @@ fn the_xing_frame_is_not_audio() {
         ([0xff, 0xf3, 0x80, 0xc0], 208, 13), // MPEG-2, mono
         ([0xff, 0xe3, 0x88, 0xc0], 576, 13), // MPEG-2.5, mono
     ] {
-        for mark in [b"Xing", b"Info"] {
-            let file = [marked(header, size, mark, at), audio.clone()].concat();
+        let audio = frames(header, size, &audio());
+        let expected = hash(&audio).unwrap();
+        for (mark, at) in [(b"Xing", at), (b"Info", at), (b"VBRI", 36)] {
+            let index = marked(header, size, mark, at);
+            let file = [index.clone(), audio.clone()].concat();
             assert_eq!(hash(&file).unwrap(), expected, "{header:x?} at {at}");
+            // ffmpeg may put a new one before the old.
+            let file = [index.repeat(2), audio.clone()].concat();
+            assert_eq!(hash(&file).unwrap(), expected, "{header:x?} at {at}");
+            // After the audio began, or anywhere else in the frame, it is
+            // audio like any other.
+            assert_ne!(hash(&[audio.clone(), index].concat()).unwrap(), expected);
+            let file = [marked(header, size, mark, at + 1), audio.clone()].concat();
+            assert_ne!(hash(&file).unwrap(), expected);
         }
-        // Anywhere else, it is just audio.
-        let file = [marked(header, size, b"Xing", at + 1), audio.clone()].concat();
-        assert_ne!(hash(&file).unwrap(), expected);
     }
 
-    let stereo = [0xff, 0xfb, 0x90, 0x00];
-    let index = marked(stereo, 417, b"Info", 36);
+    let index = marked(HEADER, 417, b"VBRI", 36);
     assert_fails!(index, HashError::NoAudio);
     assert_fails!(index[..400], HashError::Truncated);
-    // Only the first frame can be one.
-    let second = [audio.clone(), index].concat();
-    assert_ne!(hash(&second).unwrap(), expected);
-    let fraunhofer = [marked(stereo, 417, b"VBRI", 36), audio].concat();
-    assert_fails!(fraunhofer, HashError::Unsupported);
 }
 
 #[test]
-fn mp3_with_bytes_before_the_first_frame() {
-    // 128 kbit/s at 44.1 kHz: 417 bytes a frame.
-    let mut frame = vec![0xff, 0xfb, 0x90, 0x00];
-    frame.resize(417, 0x55);
-    let frames = frame.repeat(4);
-    let padded = [vec![0; 2000], frames.clone()].concat();
-    assert_ne!(hash(&padded).unwrap(), hash(&frames).unwrap());
-    let index = marked([0xff, 0xfb, 0x90, 0x00], 417, b"Info", 36);
-    let indexed = [vec![0; 2000], index, frames.clone()].concat();
-    assert_eq!(hash(&indexed).unwrap(), hash(&padded).unwrap());
-    assert_eq!(
-        hash(&[id3v2(b"x"), padded.clone()].concat()).unwrap(),
-        hash(&padded).unwrap()
-    );
-    assert_fails!([vec![0; 2000], frame].concat(), HashError::Unsupported);
+fn stray_bytes_before_the_first_mp3_frame_are_not_audio() {
+    let audio = mp3(&audio());
+    let expected = hash(&audio).unwrap();
+    let fake = |frames: usize| [mp3(&vec![7; 413 * frames]), vec![7; 1000]].concat();
+    let strays = [
+        vec![0; 1],
+        vec![0; 60_000],
+        vec![0xff; 999],
+        audio[500..834].to_vec(),
+        fake(1),
+        fake(2),
+        fake(3),
+        // Looks like the start of an AAC file.
+        [&[0xff, 0xf1, 0x50, 0x80], &[7; 700][..]].concat(),
+    ];
+    for (i, stray) in strays.into_iter().enumerate() {
+        let file = [stray.clone(), audio.clone()].concat();
+        assert_eq!(hash(&file).unwrap(), expected, "stray {i}");
+        let file = [id3v2(&stray), stray, audio.clone(), id3v1()].concat();
+        assert_eq!(hash(&file).unwrap(), expected, "tagged stray {i}");
+    }
+
+    // Never found, or never proven.
+    assert_fails!([vec![0; 70_000], audio].concat(), HashError::Unsupported);
+    assert_fails!(fake(3), HashError::Unsupported);
+    // A file too short to have enough frames counts only from its start.
+    let short = mp3(&[7; 800]);
+    assert!(hash(&short).is_ok());
+    assert_fails!([vec![0; 10], short].concat(), HashError::Unsupported);
 }
 
 #[test]

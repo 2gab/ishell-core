@@ -7,13 +7,13 @@ or retagged, on the phone and on the PC. This is the only implementation, so bot
 
 It reads the structure of the file and decodes nothing. The definition is
 [ADR 0002](../docs/adr/0002-track-identity.md), as changed by
-[ADR 0003](../docs/adr/0003-audio-hash-clarifications.md), which also lists what is refused. Both
-have test vectors.
+[ADR 0003](../docs/adr/0003-audio-hash-clarifications.md), which also lists what is refused, and
+[ADR 0004](../docs/adr/0004-mp3-first-frame.md), on where an MP3 starts. All have test vectors.
 
 | Format | What is hashed |
 |---|---|
 | AAC (ADTS) | the file without its leading and trailing tags |
-| MP3 | the same, without the Xing/Info frame |
+| MP3 | the same, from the first proven frame on, without the Xing/Info or VBRI index |
 | FLAC | the same as AAC, from the first frame on |
 | Ogg (Vorbis, Opus, FLAC) | the audio packets, without the pages |
 | MP4, M4A | every top-level `mdat` |
@@ -57,6 +57,5 @@ The app keeps ownership of the descriptor. A pipe, which some cloud providers re
 
 - MP3, AAC and FLAC do not say where their audio ends. If one is cut in the middle of the audio,
   it still gets a hash, but a different one from the whole file.
-- `ffmpeg -c copy` keeps the hash of an MP3, unless there are stray bytes before its first frame:
-  ffmpeg drops them, and the hash changes.
+- An MP3 in the free format has no hash: its frames do not declare their size.
 - Converting to another format, or encoding again, changes the hash.
